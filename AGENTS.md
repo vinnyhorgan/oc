@@ -56,7 +56,7 @@ Treat `src/` as primary and `vendor/` as secondary:
 6. `c_file` only after the structural tools have narrowed the read target.
 7. `grep` only for strings, comments, or non-symbol patterns.
 
-### Tool Reference (14 tools)
+### Tool Reference (13 tools)
 
 | # | Tool | Purpose | Key Params |
 |---|------|---------|------------|
@@ -106,6 +106,9 @@ Use `scope: "vendor"` or `scope: "all"` when the task requires dependency intern
 - **"What headers does this file include?"** -> `c_includes`
 - **"Where is this variable, type, macro, or struct field used?"** -> `c_references`
 - **"What headers are included across src/?"** -> `c_includes` with `dir: "src"`
+- **"Show me a non-C file"** -> `ctx_read` (works on any file type)
+- **"Read several files quickly"** -> `ctx_multi_read`
+- **"What changed since I edited this file?"** -> `ctx_delta`
 
 ### Do Not
 
@@ -117,10 +120,54 @@ Use `scope: "vendor"` or `scope: "all"` when the task requires dependency intern
 - Do NOT open large files until a cindex tool has narrowed the target file and symbol.
 - Do NOT prefer `vendor/` matches over `src/` matches unless the task is explicitly about dependency internals.
 
+## Context Management (ctx tools)
+
+Language-agnostic tools for reading files with token-optimized caching. Use these for all non-C file reads and for C files when cindex structural tools aren't needed.
+
+### Session Cache
+
+All ctx tools share an in-memory cache. First read loads the file. Re-reads of unchanged files in `full` mode return a ~13-token cache marker instead of the full content. The cache assigns short labels (F1, F2...) to file paths for compact references.
+
+### Tool Reference (5 tools)
+
+| # | Tool | Purpose | Key Params |
+|---|------|---------|------------|
+| 1 | `ctx_read` | Read a file with token-aware modes. Cache hits on unchanged files cost ~13 tokens. | `file`, `mode?` (full/signatures/map/reference/auto), `lines?` (e.g. "1-20") |
+| 2 | `ctx_multi_read` | Batch-read multiple files in one call. Each file individually cached. | `files` (string[]), `mode?` |
+| 3 | `ctx_delta` | Return only what changed since the last read (Myers diff). First call caches, subsequent calls return diff hunks. | `file` |
+| 4 | `ctx_outline` | Symbol list with kind filtering. Fewer tokens than full read. | `file`, `kind?` (fn/struct/enum/typedef/macro/class) |
+| 5 | `ctx_overview` | Project map using stat only (no file reading). Fast on large projects. Shows files grouped by directory with size estimates. | _none_ |
+
+### Read Modes
+
+- **`full`** — complete file content. Re-reads of unchanged files get cache markers.
+- **`signatures`** — extracted symbol signatures (functions, structs, enums, etc.). Best for understanding a file's API.
+- **`map`** — top-level symbols only. Quickest file scan.
+- **`reference`** — metadata only (line count, token count, extension).
+- **`auto`** — returns `full` for small files (≤40 lines), `signatures` for large files.
+- **`lines`** — use the `lines` parameter (e.g. `"5,10-20"`) instead of mode. Returns numbered line ranges.
+
+### When to Use Which
+
+- **`ctx_overview` vs `c_overview`**: `ctx_overview` is language-agnostic, stat-based, shows all source files. `c_overview` is C-specific, shows symbol stats and entry points. Use `c_overview` for C projects.
+- **`ctx_read` vs `c_file`**: `c_file` is C-specific with offset/limit and 500-line caps. `ctx_read` has caching, multiple modes, and works on any file. Prefer `ctx_read` for non-C files and for re-reads.
+- **`ctx_delta`**: Use after editing a file. Read once, edit, then delta-read to see only changes. Saves 80-99% tokens vs re-reading.
+
+### Workflow
+
+1. `ctx_overview` for project shape (non-C projects).
+2. `ctx_read mode="signatures"` or `ctx_outline` for a file's API.
+3. `ctx_read mode="full"` when you need the source.
+4. `ctx_delta` after edits to verify only what changed.
+5. `ctx_multi_read mode="reference"` for quick metadata on several files.
+
 ## Context And Token Discipline
 
 - Optimize for minimum context inflow before each answer or edit.
 - Use cindex tools to answer structural questions before reading code.
+- Use ctx caching: re-reading a file you already read returns a ~13-token marker instead of the full content.
+- Use `ctx_delta` after editing a file instead of re-reading it in full.
+- Use `ctx_multi_read` when you need metadata or signatures from several files at once.
 - Prefer one precise tool call over several exploratory searches.
 - Read the smallest useful amount of source after cindex identifies the target.
 - Treat `c_overview`, `c_lookup`, `c_search`, `c_symbols`, and `c_struct` as context-preserving tools.
