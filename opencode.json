@@ -1,6 +1,20 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "lsp": false,
+  "compaction": {
+    "auto": true,
+    "prune": true,
+    "reserved": 12000
+  },
+  "watcher": {
+    "ignore": [
+      ".git/**",
+      "node_modules/**",
+      "build/**",
+      "dist/**",
+      ".cache/**"
+    ]
+  },
   "mcp": {
     "tavily": {
       "type": "remote",

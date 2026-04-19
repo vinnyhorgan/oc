@@ -20,6 +20,8 @@ type SymbolKind = "function" | "struct" | "enum" | "typedef" | "macro" | "global
 interface Symbol {
   name: string
   kind: SymbolKind
+  isDefinition: boolean
+  isInternal: boolean
   file: string
   startLine: number
   endLine: number
@@ -47,16 +49,24 @@ interface IncludeEntry {
   isSystem: boolean
 }
 
+interface ReferenceEntry {
+  name: string
+  file: string
+  line: number
+  text: string
+}
+
 interface FileInfo {
   mtime: number
   symbols: Symbol[]
   calls: CallEdge[]
   includes: IncludeEntry[]
+  references: ReferenceEntry[]
   structFields: Record<string, StructField[]>
 }
 
 interface ProjectIndex {
-  version: 1
+  version: 2
   projectRoot: string
   files: Record<string, FileInfo>
   nameIndex: Record<string, Symbol[]>
@@ -142,7 +152,13 @@ function symbolRelevanceScore(symbol: Symbol): number {
 }
 
 function compareSymbols(a: Symbol, b: Symbol): number {
+  const aDefinition = a.isDefinition ? 0 : 1
+  const bDefinition = b.isDefinition ? 0 : 1
+  const aInternal = a.isInternal ? 1 : 0
+  const bInternal = b.isInternal ? 1 : 0
   return symbolRelevanceScore(a) - symbolRelevanceScore(b)
+    || aDefinition - bDefinition
+    || aInternal - bInternal
     || compareFileRelevance(a.file, b.file)
     || a.startLine - b.startLine
     || a.name.localeCompare(b.name)
@@ -176,7 +192,7 @@ function loadCache(root: string): ProjectIndex | null {
   try {
     const data = fs.readFileSync(cp, "utf-8")
     const idx: ProjectIndex = JSON.parse(data)
-    if (idx.version !== 1) return null
+    if (idx.version !== 2) return null
     if (idx.projectRoot !== root) return null
     idx.nameIndex = buildNameIndex(idx)
     return idx
@@ -239,6 +255,7 @@ let Q_CALL: Query | null = null
 let Q_INCLUDE: Query | null = null
 let Q_STRUCT_NAMED: Query | null = null
 let Q_STRUCT_ANON: Query | null = null
+let Q_REFERENCE: Query | null = null
 
 async function ensureInit(): Promise<void> {
   if (C && parser) return
@@ -260,6 +277,7 @@ async function ensureInit(): Promise<void> {
   Q_INCLUDE = new Query(C, "(preproc_include path: (_) @path) @inc")
   Q_STRUCT_NAMED = new Query(C, "(struct_specifier name: (type_identifier) @name body: (field_declaration_list) @body) @s")
   Q_STRUCT_ANON = new Query(C, "(type_definition type: (struct_specifier body: (field_declaration_list) @body) declarator: (type_identifier) @name) @td")
+  Q_REFERENCE = new Query(C, "[(identifier) (type_identifier)] @ref")
 }
 
 function findIdentifier(node: any): string | null {
@@ -306,14 +324,48 @@ function hasParamList(node: any): boolean {
   return false
 }
 
-function makeSym(name: string, kind: SymbolKind, file: string, node: any): Symbol {
+function hasStorageClass(node: any, value: string): boolean {
+  if (!node) return false
+  if (node.type === "storage_class_specifier" && node.text === value) return true
+  for (let i = 0; i < node.childCount; i++) {
+    if (hasStorageClass(node.child(i), value)) return true
+  }
+  return false
+}
+
+function symbolKey(symbol: Pick<Symbol, "name" | "file" | "isInternal">): string {
+  return symbol.isInternal ? `${symbol.file}::${symbol.name}` : symbol.name
+}
+
+function functionKeyMatches(key: string, name: string, file?: string): boolean {
+  if (key === name) return true
+  const suffix = `::${name}`
+  if (!key.endsWith(suffix)) return false
+  if (!file) return true
+  return key === `${file}${suffix}`
+}
+
+function functionSelectorMatches(key: string, selector: string, file?: string): boolean {
+  if (selector.includes("::")) return key === selector
+  return functionKeyMatches(key, selector, file)
+}
+
+function displayFunctionKey(key: string): string {
+  const separator = key.lastIndexOf("::")
+  if (separator === -1) return `${key}()`
+  const file = key.slice(0, separator)
+  const name = key.slice(separator + 2)
+  return `${name}() [${file}]`
+}
+
+function makeSym(name: string, kind: SymbolKind, file: string, node: any, isDefinition = true, isInternal = false): Symbol {
   const lines = node.text.split("\n")
   let sig = lines[0]!.trim()
   if (kind === "struct" || kind === "enum" || kind === "typedef") {
     sig = lines.slice(0, 2).join("\n").trim()
   }
   return {
-    name, kind, file,
+    name, kind, isDefinition, isInternal, file,
     startLine: node.startPosition.row + 1,
     endLine: node.endPosition.row + 1,
     startByte: node.startIndex,
@@ -365,21 +417,23 @@ interface ParseResult {
   symbols: Symbol[]
   calls: CallEdge[]
   includes: IncludeEntry[]
+  references: ReferenceEntry[]
   structFields: Record<string, StructField[]>
 }
 
 function parseFile(source: string, relFile: string): ParseResult {
-  if (!C || !parser || !Q_FN) return { symbols: [], calls: [], includes: [], structFields: {} }
+  if (!C || !parser || !Q_FN) return { symbols: [], calls: [], includes: [], references: [], structFields: {} }
   const tree = parser.parse(source)
   const root = tree.rootNode
   const syms: Symbol[] = []
   const structFields: Record<string, StructField[]> = {}
+  const lines = source.split("\n")
 
   for (const m of Q_FN.matches(root)) {
     const node = m.captures[0]!.node
     const decl = node.childForFieldName("declarator")
     const name = findIdentifier(decl)
-    if (name) syms.push(makeSym(name, "function", relFile, node))
+    if (name) syms.push(makeSym(name, "function", relFile, node, true, hasStorageClass(node, "static")))
   }
 
   for (const m of Q_STRUCT!.matches(root)) {
@@ -429,11 +483,15 @@ function parseFile(source: string, relFile: string): ParseResult {
     for (let j = 0; j < child.childCount; j++) {
       const decl = child.child(j)
       if (!isDeclaratorNode(decl)) continue
-      if (hasParamList(decl)) continue
+      if (hasParamList(decl)) {
+        const name = findIdentifier(decl)
+        if (name) syms.push(makeSym(name, "function", relFile, child, false, hasStorageClass(child, "static")))
+        continue
+      }
       for (const name of collectDeclaratorNames(decl)) {
         if (seenGlobals.has(name)) continue
         seenGlobals.add(name)
-        syms.push(makeSym(name, "global", relFile, child))
+        syms.push(makeSym(name, "global", relFile, child, true, hasStorageClass(child, "static")))
       }
     }
   }
@@ -450,6 +508,7 @@ function parseFile(source: string, relFile: string): ParseResult {
 
   const calls: CallEdge[] = []
   const seen = new Set<string>()
+  const functions = syms.filter((symbol) => symbol.kind === "function")
   for (const m of Q_CALL!.matches(root)) {
     const callNode = m.captures[0]!.node
     const funcNode = m.captures[1]!.node
@@ -458,19 +517,32 @@ function parseFile(source: string, relFile: string): ParseResult {
 
     const row = callNode.startPosition.row
     let callerName: string | null = null
+    let callerSymbol: Symbol | null = null
     let bestDepth = -1
-    for (const s of syms) {
+    for (const s of functions) {
       if (s.kind !== "function") continue
       if (s.startLine <= row + 1 && s.endLine >= row + 1) {
-        if (s.startLine > bestDepth) { bestDepth = s.startLine; callerName = s.name }
+        if (s.startLine > bestDepth) {
+          bestDepth = s.startLine
+          callerName = s.name
+          callerSymbol = s
+        }
       }
     }
-    if (!callerName) continue
+    if (!callerName || !callerSymbol) continue
 
-    const key = `${callerName}:${callee}:${row}`
+    const localInternal = functions.find((symbol) =>
+      symbol.name === callee &&
+      symbol.file === relFile &&
+      symbol.isInternal,
+    )
+    const calleeKey = localInternal ? symbolKey(localInternal) : callee
+    const callerKey = symbolKey(callerSymbol)
+
+    const key = `${callerKey}:${calleeKey}:${row}`
     if (seen.has(key)) continue
     seen.add(key)
-    calls.push({ caller: callerName, callee, file: relFile, line: row + 1 })
+    calls.push({ caller: callerKey, callee: calleeKey, file: relFile, line: row + 1 })
   }
 
   const includes: IncludeEntry[] = []
@@ -483,7 +555,24 @@ function parseFile(source: string, relFile: string): ParseResult {
     includes.push({ file: relFile, path: p, isSystem })
   }
 
-  return { symbols: syms, calls, includes, structFields }
+  const references: ReferenceEntry[] = []
+  const seenRefs = new Set<string>()
+  for (const m of Q_REFERENCE!.matches(root)) {
+    const refNode = m.captures[0]!.node
+    const name = refNode.text
+    const line = refNode.startPosition.row + 1
+    const key = `${name}:${line}:${refNode.startIndex}`
+    if (seenRefs.has(key)) continue
+    seenRefs.add(key)
+    references.push({
+      name,
+      file: relFile,
+      line,
+      text: lines[line - 1]?.trim() ?? "",
+    })
+  }
+
+  return { symbols: syms, calls, includes, references, structFields }
 }
 
 // ── Name Index ─────────────────────────────────────────────────────────────
@@ -527,7 +616,7 @@ interface CIndexer {
 }
 
 async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
-  const emptyIndex: ProjectIndex = { version: 1, projectRoot: root, files: {}, nameIndex: {} }
+  const emptyIndex: ProjectIndex = { version: 2, projectRoot: root, files: {}, nameIndex: {} }
   const noopIndexer: CIndexer = { index: emptyIndex, root, updateFile: () => {} }
 
   const files = collectCurrentFiles(root)
@@ -539,7 +628,7 @@ async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
   await ensureInit()
 
   const cached = loadCache(root)
-  const index: ProjectIndex = cached ?? { version: 1, projectRoot: root, files: {}, nameIndex: {} }
+  const index: ProjectIndex = cached ?? { version: 2, projectRoot: root, files: {}, nameIndex: {} }
 
   function doParseFile(relPath: string): FileInfo | null {
     const fullPath = path.join(root, relPath)
@@ -547,13 +636,14 @@ async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
       const stat = fs.statSync(fullPath)
       const source = fs.readFileSync(fullPath, "utf-8")
       const result = parseFile(source, relPath)
-      const info: FileInfo = {
-        mtime: stat.mtimeMs,
-        symbols: result.symbols,
-        calls: result.calls,
-        includes: result.includes,
-        structFields: result.structFields,
-      }
+        const info: FileInfo = {
+          mtime: stat.mtimeMs,
+          symbols: result.symbols,
+          calls: result.calls,
+          includes: result.includes,
+          references: result.references,
+          structFields: result.structFields,
+        }
       index.files[relPath] = info
       return info
     } catch {
@@ -633,8 +723,18 @@ function implementation(index: ProjectIndex, name: string, root: string, file?: 
   if (!name) return null
   const matches = lookup(index, name)
   if (matches.length === 0) return null
-  let sym: Symbol | undefined = matches.length === 1 ? matches[0] : bestSymbolMatch(matches, "function")
-  if (file) sym = matches.find(s => s.file === file) ?? sym
+  const functionMatches = matches.filter((symbol) => symbol.kind === "function")
+  const definitionMatches = functionMatches.filter((symbol) => symbol.isDefinition)
+  let sym: Symbol | undefined = bestSymbolMatch(definitionMatches)
+    ?? bestSymbolMatch(functionMatches)
+    ?? bestSymbolMatch(matches, "function")
+  if (file) {
+    const fileMatches = matches.filter((symbol) => symbol.file === file)
+    sym = bestSymbolMatch(fileMatches.filter((symbol) => symbol.kind === "function" && symbol.isDefinition))
+      ?? bestSymbolMatch(fileMatches.filter((symbol) => symbol.kind === "function"))
+      ?? bestSymbolMatch(fileMatches)
+      ?? sym
+  }
   if (!sym) return null
 
   const fullPath = path.join(root, sym.file)
@@ -660,38 +760,42 @@ function getStructFields(index: ProjectIndex, name: string): StructField[] | nul
   return null
 }
 
-function callers(index: ProjectIndex, name: string, file?: string): CallEdge[] {
+function callers(index: ProjectIndex, name: string, file?: string, targetFile?: string): CallEdge[] {
   if (!name) return []
   const results: CallEdge[] = []
   for (const [relFile, info] of Object.entries(index.files)) {
     if (file && relFile !== file) continue
     for (const c of info.calls) {
-      if (c.callee === name) results.push(c)
+      if (functionSelectorMatches(c.callee, name, targetFile)) results.push(c)
     }
   }
   return results.sort(compareCallEdges)
 }
 
-function callees(index: ProjectIndex, name: string): CallEdge[] {
+function callees(index: ProjectIndex, name: string, file?: string): CallEdge[] {
   if (!name) return []
   const results: CallEdge[] = []
   for (const info of Object.values(index.files)) {
     for (const c of info.calls) {
-      if (c.caller === name) results.push(c)
+      if (functionSelectorMatches(c.caller, name, file)) results.push(c)
     }
   }
   return results.sort((a, b) => compareCallEdges(a, b) || a.callee.localeCompare(b.callee))
 }
 
-function callchain(index: ProjectIndex, name: string, maxDepth = 5): {
+function callchain(index: ProjectIndex, name: string, file: string | undefined, maxDepth = 5): {
   directCallers: CallEdge[]
   directCallees: CallEdge[]
   transitiveCallers: string[]
   transitiveCallees: string[]
 } {
   // Verify function exists in index before building chain
-  const exists = lookup(index, name).length > 0 ||
-    Object.values(index.files).some(info => info.calls.some(c => c.caller === name || c.callee === name))
+  const exists = lookup(index, name).some((symbol) =>
+    symbol.kind === "function" && (!file || symbol.file === file),
+  ) ||
+    Object.values(index.files).some((info) => info.calls.some((c) =>
+      functionKeyMatches(c.caller, name, file) || functionKeyMatches(c.callee, name, file),
+    ))
   if (!exists) {
     return { directCallers: [], directCallees: [], transitiveCallers: [], transitiveCallees: [] }
   }
@@ -705,7 +809,7 @@ function callchain(index: ProjectIndex, name: string, maxDepth = 5): {
     if (depth > maxDepth || calleeSeen.has(fn)) return
     calleeSeen.add(fn)
     transitiveCallees.push(fn)
-    const edges = callees(index, fn)
+    const edges = depth === 0 ? callees(index, name, file) : callees(index, fn)
     for (const e of edges) walkCallees(e.callee, depth + 1)
   }
 
@@ -713,15 +817,15 @@ function callchain(index: ProjectIndex, name: string, maxDepth = 5): {
     if (depth > maxDepth || callerSeen.has(fn)) return
     callerSeen.add(fn)
     transitiveCallers.push(fn)
-    const edges = callers(index, fn)
+    const edges = depth === 0 ? callers(index, name, undefined, file) : callers(index, fn)
     for (const e of edges) walkCallers(e.caller, depth + 1)
   }
 
-  walkCallers(name, 0)
-  walkCallees(name, 0)
+  walkCallers(file ? `${file}::${name}` : name, 0)
+  walkCallees(file ? `${file}::${name}` : name, 0)
 
-  const directCallers = callers(index, name)
-  const directCallees = callees(index, name)
+  const directCallers = callers(index, name, undefined, file)
+  const directCallees = callees(index, name, file)
 
   return { directCallers, directCallees, transitiveCallers, transitiveCallees }
 }
@@ -745,7 +849,7 @@ function projectOverview(index: ProjectIndex): string {
     byKind.set(s.kind, (byKind.get(s.kind) ?? 0) + 1)
   }
 
-  const mains = allSyms.filter(s => s.name === "main" && s.kind === "function")
+  const mains = allSyms.filter(s => s.name === "main" && s.kind === "function" && s.isDefinition)
   const preferredMains = mains.filter((symbol) => fileScope(symbol.file) === "src")
   const shownMains = preferredMains.length > 0 ? preferredMains : mains
 
@@ -809,11 +913,13 @@ function createLogger(client: unknown): Logger {
 // ── Output Formatters ──────────────────────────────────────────────────────
 
 function symBrief(s: Symbol): string {
-  return `  ${s.kind.padEnd(8)} ${s.file}:${s.startLine}  ${s.signature}`
+  const kindLabel = s.isDefinition ? s.kind : `${s.kind} decl`
+  return `  ${kindLabel.padEnd(8)} ${s.file}:${s.startLine}  ${s.signature}`
 }
 
 function symDetail(s: Symbol): string {
-  return `${s.kind} ${s.name}\n  file: ${s.file}:${s.startLine}-${s.endLine}\n  signature: ${s.signature}`
+  const suffix = s.isDefinition ? "" : " (declaration)"
+  return `${s.kind} ${s.name}${suffix}\n  file: ${s.file}:${s.startLine}-${s.endLine}\n  signature: ${s.signature}`
 }
 
 function formatSymbols(syms: Symbol[], verbose = false): string {
@@ -845,37 +951,23 @@ function summarizeScopes(symbols: Symbol[]): string | null {
 }
 
 function formatCallEdge(e: CallEdge): string {
-  return `  ${e.file}:${e.line}  ${e.caller}() -> ${e.callee}()`
+  return `  ${e.file}:${e.line}  ${displayFunctionKey(e.caller)} -> ${displayFunctionKey(e.callee)}`
 }
 
-function findReferences(root: string, index: ProjectIndex, name: string, file?: string): { file: string; line: number; text: string }[] {
+function findReferences(index: ProjectIndex, name: string, file?: string): { file: string; line: number; text: string }[] {
   if (!name) return []
   const results: { file: string; line: number; text: string }[] = []
   const files = file ? [file] : Object.keys(index.files)
-  
-  // Escape regex special characters and build word boundary pattern
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const pattern = `\\b${escaped}\\b`
-  const regex = new RegExp(pattern)
-  
+
   for (const relFile of files) {
-    const fullPath = path.join(root, relFile)
-    try {
-      const content = fs.readFileSync(fullPath, "utf-8")
-      const lines = content.split("\n")
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!
-        if (regex.test(line)) {
-          results.push({
-            file: relFile,
-            line: i + 1,
-            text: line.trim(),
-          })
-        }
-      }
-    } catch { /* skip */ }
+    const info = index.files[relFile]
+    if (!info) continue
+    for (const ref of info.references) {
+      if (ref.name !== name) continue
+      results.push({ file: ref.file, line: ref.line, text: ref.text })
+    }
   }
-  
+
   return results.sort(compareReferences)
 }
 
@@ -972,10 +1064,11 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
         description: "Find all call sites of a C function across the project.",
         args: {
           name: tool.schema.string().describe("Function name"),
-          file: tool.schema.string().optional().describe("Restrict search to a file"),
+          file: tool.schema.string().optional().describe("Restrict callers to a file and disambiguate static functions by file"),
         },
         execute: async (args) => {
-          const edges = callers(idx, args.name, normalizeIndexedFile(root, args.file))
+          const file = normalizeIndexedFile(root, args.file)
+          const edges = callers(idx, args.name, file, file)
           if (edges.length === 0) return `No callers found for '${args.name}'.`
           return `Callers of '${args.name}' (${edges.length}):\n${edges.map(formatCallEdge).join("\n")}`
         },
@@ -985,9 +1078,10 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
         description: "Find all functions called by a given function.",
         args: {
           name: tool.schema.string().describe("Function name"),
+          file: tool.schema.string().optional().describe("Disambiguate static functions by file"),
         },
         execute: async (args) => {
-          const edges = callees(idx, args.name)
+          const edges = callees(idx, args.name, normalizeIndexedFile(root, args.file))
           if (edges.length === 0) return `No callees found for '${args.name}' or function not found.`
           return `Callees of '${args.name}' (${edges.length}):\n${edges.map(formatCallEdge).join("\n")}`
         },
@@ -997,10 +1091,11 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
         description: "Get the transitive call chain of a C function (who calls it and what it calls, recursively).",
         args: {
           name: tool.schema.string().describe("Function name"),
+          file: tool.schema.string().optional().describe("Disambiguate static functions by file"),
           max_depth: tool.schema.number().optional().describe("Max recursion depth (default: 5)"),
         },
         execute: async (args) => {
-          const chain = callchain(idx, args.name, args.max_depth ?? 5)
+          const chain = callchain(idx, args.name, normalizeIndexedFile(root, args.file), args.max_depth ?? 5)
           if (chain.transitiveCallees.length === 0 && chain.transitiveCallers.length === 0) {
             return `Function '${args.name}' not found in index.`
           }
@@ -1008,10 +1103,10 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
           lines.push(`Call chain for '${args.name}':`)
           lines.push("")
           lines.push(`Transitive callers (${chain.transitiveCallers.length}):`)
-          lines.push(...chain.transitiveCallers.map((fn, i) => `  ${i + 1}. ${fn}`))
+          lines.push(...chain.transitiveCallers.map((fn, i) => `  ${i + 1}. ${displayFunctionKey(fn)}`))
           lines.push("")
           lines.push(`Transitive callees (${chain.transitiveCallees.length}):`)
-          lines.push(...chain.transitiveCallees.map((fn, i) => `  ${i + 1}. ${fn}`))
+          lines.push(...chain.transitiveCallees.map((fn, i) => `  ${i + 1}. ${displayFunctionKey(fn)}`))
           if (chain.directCallers.length > 0) {
             lines.push("")
             lines.push(`Direct callers (${chain.directCallers.length}):`)
@@ -1079,7 +1174,7 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
           if (args.file && !file) {
             return `File '${args.file}' is outside the project root.`
           }
-          const refs = findReferences(root, idx, args.name, file)
+          const refs = findReferences(idx, args.name, file)
           if (refs.length === 0) return `No references found for '${args.name}'.`
           const truncated = refs.length > maxResults
           const shown = refs.slice(0, maxResults)

@@ -217,6 +217,29 @@ describe("cindex plugin", () => {
     expect(includes).toContain('"local"  local.h')
   })
 
+  test("implementation prefers definitions over declarations", async () => {
+    const root = createRoot("cindex-impl-definition")
+    writeProject(root, {
+      "src/api.h": "int helper(void);\n",
+      "src/main.c": [
+        "#include \"api.h\"",
+        "int helper(void) {",
+        "  return 7;",
+        "}",
+        "",
+      ].join("\n"),
+    })
+
+    const hooks = await createPlugin(root)
+    const impl = await runTool(hooks, root, "c_impl", { name: "helper" })
+    const implFromHeader = await runTool(hooks, root, "c_impl", { name: "helper", file: "src/api.h" })
+
+    expect(impl).toContain("src/main.c:2")
+    expect(impl).toContain("return 7;")
+    expect(implFromHeader).toContain("src/api.h:1")
+    expect(implFromHeader).toContain("int helper(void);")
+  })
+
   test("supports symbol listing and include lookup with normalized file paths", async () => {
     const root = createRoot("cindex-file-filters")
     writeProject(root, {
@@ -315,6 +338,59 @@ describe("cindex plugin", () => {
     expect(filtered).toContain("from_b() -> target()")
   })
 
+  test("disambiguates duplicate static function names across files in call tools", async () => {
+    const root = createRoot("cindex-static-call-scope")
+    writeProject(root, {
+      "src/a.c": [
+        "static int helper(void) { return 1; }",
+        "int top_a(void) { return helper(); }",
+        "",
+      ].join("\n"),
+      "src/b.c": [
+        "static int helper(void) { return 2; }",
+        "int top_b(void) { return helper(); }",
+        "",
+      ].join("\n"),
+    })
+
+    const hooks = await createPlugin(root)
+    const calleesA = await runTool(hooks, root, "c_callees", { name: "top_a", file: "src/a.c" })
+    const calleesB = await runTool(hooks, root, "c_callees", { name: "top_b", file: "src/b.c" })
+    const chainA = await runTool(hooks, root, "c_callchain", { name: "top_a", file: "src/a.c" })
+
+    expect(calleesA).toContain("top_a() -> helper() [src/a.c]")
+    expect(calleesA).not.toContain("helper() [src/b.c]")
+    expect(calleesB).toContain("top_b() -> helper() [src/b.c]")
+    expect(chainA).toContain("1. top_a()")
+    expect(chainA).toContain("2. helper() [src/a.c]")
+    expect(chainA).not.toContain("helper() [src/b.c]")
+  })
+
+  test("callers disambiguates duplicate static callee names by file", async () => {
+    const root = createRoot("cindex-static-callers")
+    writeProject(root, {
+      "src/a.c": [
+        "static int helper(void) { return 1; }",
+        "int top_a(void) { return helper(); }",
+        "",
+      ].join("\n"),
+      "src/b.c": [
+        "static int helper(void) { return 2; }",
+        "int top_b(void) { return helper(); }",
+        "",
+      ].join("\n"),
+    })
+
+    const hooks = await createPlugin(root)
+    const callersA = await runTool(hooks, root, "c_callers", { name: "helper", file: "src/a.c" })
+    const callersB = await runTool(hooks, root, "c_callers", { name: "helper", file: "src/b.c" })
+
+    expect(callersA).toContain("top_a() -> helper() [src/a.c]")
+    expect(callersA).not.toContain("top_b() -> helper() [src/b.c]")
+    expect(callersB).toContain("top_b() -> helper() [src/b.c]")
+    expect(callersB).not.toContain("top_a() -> helper() [src/a.c]")
+  })
+
   test("rejects file paths outside the project root", async () => {
     const root = createRoot("cindex-paths")
     writeProject(root, {
@@ -364,6 +440,26 @@ describe("cindex plugin", () => {
     expect(lookup).toContain("Matches: 1 in src/, 1 in vendor/")
     expect(lookup.indexOf("file: src/main.c:1-1")).toBeLessThan(lookup.indexOf("file: vendor/lib/helper.c:1-1"))
     expect(impl).toContain("src/main.c:1")
+    expect(impl).toContain("return 1;")
+  })
+
+  test("indexes function declarations and prefers definitions over prototypes", async () => {
+    const root = createRoot("cindex-function-decls")
+    writeProject(root, {
+      "src/api.h": "int helper(void);\nint only_declared(int x);\n",
+      "src/main.c": "#include \"api.h\"\nint helper(void) { return 1; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+    const helper = await runTool(hooks, root, "c_lookup", { name: "helper" })
+    const declared = await runTool(hooks, root, "c_lookup", { name: "only_declared" })
+    const impl = await runTool(hooks, root, "c_impl", { name: "helper" })
+
+    expect(helper).toContain("function helper\n  file: src/main.c:2-2")
+    expect(helper).toContain("function helper (declaration)\n  file: src/api.h:1-1")
+    expect(helper.indexOf("src/main.c:2-2")).toBeLessThan(helper.indexOf("src/api.h:1-1"))
+    expect(declared).toContain("function only_declared (declaration)")
+    expect(impl).toContain("src/main.c:2")
     expect(impl).toContain("return 1;")
   })
 
@@ -420,6 +516,30 @@ describe("cindex plugin", () => {
     expect(refs).not.toContain("helper_extra")
   })
 
+  test("references ignore comments and strings and include real identifiers only", async () => {
+    const root = createRoot("cindex-ast-refs")
+    writeProject(root, {
+      "main.c": [
+        "int helper(void) { return 1; }",
+        "int main(void) {",
+        "  // helper should not count here",
+        '  const char *s = "helper should not count here either";',
+        "  return helper();",
+        "}",
+        "",
+      ].join("\n"),
+    })
+
+    const hooks = await createPlugin(root)
+    const refs = await runTool(hooks, root, "c_references", { name: "helper" })
+
+    expect(refs).toContain("References to 'helper' (2):")
+    expect(refs).toContain("main.c:1")
+    expect(refs).toContain("main.c:5")
+    expect(refs).not.toContain("main.c:3")
+    expect(refs).not.toContain("main.c:4")
+  })
+
   test("truncates reference output when max_results is set", async () => {
     const root = createRoot("cindex-ref-limit")
     writeProject(root, {
@@ -452,5 +572,21 @@ describe("cindex plugin", () => {
     const restarted = await createPlugin(root)
     expect(await runTool(restarted, root, "c_lookup", { name: "alpha" })).toContain("not found")
     expect(await runTool(restarted, root, "c_lookup", { name: "gamma" })).toContain("function gamma")
+  })
+
+  test("callchain rejects non-function symbols", async () => {
+    const root = createRoot("cindex-callchain-nonfunction")
+    writeProject(root, {
+      "main.c": [
+        "int value = 1;",
+        "int main(void) { return value; }",
+        "",
+      ].join("\n"),
+    })
+
+    const hooks = await createPlugin(root)
+    const output = await runTool(hooks, root, "c_callchain", { name: "value" })
+
+    expect(output).toBe("Function 'value' not found in index.")
   })
 })
