@@ -329,6 +329,75 @@ describe("cindex plugin", () => {
     expect(refOutput).toBe("File '../etc/passwd' is outside the project root.")
   })
 
+  test("skips vendored example and test directories while indexing vendor code", async () => {
+    const root = createRoot("cindex-vendor-noise")
+    writeProject(root, {
+      "src/main.c": "int main(void) { return helper(); }\nint helper(void) { return 1; }\n",
+      "vendor/lib/core.c": "int lib_core(void) { return 1; }\n",
+      "vendor/lib/examples/example.c": "int example_main(void) { return 0; }\n",
+      "vendor/lib/tests/test.c": "int test_main(void) { return 0; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+    const overview = await runTool(hooks, root, "c_overview", {})
+    const libCore = await runTool(hooks, root, "c_lookup", { name: "lib_core" })
+    const example = await runTool(hooks, root, "c_lookup", { name: "example_main" })
+    const testMain = await runTool(hooks, root, "c_lookup", { name: "test_main" })
+
+    expect(overview).toContain("Files: 2 total")
+    expect(libCore).toContain("function lib_core")
+    expect(example).toContain("not found")
+    expect(testMain).toContain("not found")
+  })
+
+  test("prefers src matches over vendor matches in lookup and implementation", async () => {
+    const root = createRoot("cindex-src-priority")
+    writeProject(root, {
+      "src/main.c": "int helper(void) { return 1; }\n",
+      "vendor/lib/helper.c": "int helper(void) { return 2; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+    const lookup = await runTool(hooks, root, "c_lookup", { name: "helper" })
+    const impl = await runTool(hooks, root, "c_impl", { name: "helper" })
+
+    expect(lookup).toContain("Matches: 1 in src/, 1 in vendor/")
+    expect(lookup.indexOf("file: src/main.c:1-1")).toBeLessThan(lookup.indexOf("file: vendor/lib/helper.c:1-1"))
+    expect(impl).toContain("src/main.c:1")
+    expect(impl).toContain("return 1;")
+  })
+
+  test("overview prefers src entry points and reports repo layout", async () => {
+    const root = createRoot("cindex-overview-layout")
+    writeProject(root, {
+      "src/main.c": "int main(void) { return 0; }\n",
+      "vendor/lib/core.c": "int lib_core(void) { return 1; }\n",
+      "vendor/tool/main.c": "int main(void) { return 2; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+    const overview = await runTool(hooks, root, "c_overview", {})
+
+    expect(overview).toContain("Layout: 1 src/, 2 vendor/, 0 other")
+    expect(overview).toContain("Entry points: src/main.c:1")
+    expect(overview).toContain("Vendor entry points indexed: 1")
+  })
+
+  test("search surfaces src symbols before vendor symbols", async () => {
+    const root = createRoot("cindex-search-priority")
+    writeProject(root, {
+      "src/app.c": "int kri_draw(void) { return 1; }\n",
+      "vendor/lib/kri_draw.c": "int kri_draw_vendor(void) { return 2; }\n",
+      "vendor/lib/kri_only.c": "int kri_extra(void) { return 3; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+    const output = await runTool(hooks, root, "c_search", { query: "kri" })
+
+    expect(output).toContain("Matches: 1 in src/, 2 in vendor/")
+    expect(output.indexOf("src/app.c:1")).toBeLessThan(output.indexOf("vendor/lib/kri_draw.c:1"))
+  })
+
   test("reads indexed files and finds exact-word references", async () => {
     const root = createRoot("cindex-refs")
     writeProject(root, {

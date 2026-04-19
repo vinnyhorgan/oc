@@ -62,6 +62,8 @@ interface ProjectIndex {
   nameIndex: Record<string, Symbol[]>
 }
 
+type FileScope = "src" | "vendor" | "other"
+
 // ── Cache ──────────────────────────────────────────────────────────────────
 
 const CACHE_DIR = path.join(
@@ -80,28 +82,87 @@ const IGNORE_DIRS = new Set([
   ".github", ".circleci", ".vscode", ".eclipse", ".settings",
 ])
 
-function isIgnored(name: string): boolean {
-  return IGNORE_DIRS.has(name)
+const VENDORED_NOISE_DIRS = new Set([
+  "test", "tests", "example", "examples", "docs", "doc",
+  "benchmark", "benchmarks", "sample", "samples", "demo", "demos",
+])
+
+function isIgnored(name: string, relDir = ""): boolean {
+  if (IGNORE_DIRS.has(name)) return true
+
+  const segments = relDir.split(path.sep).filter(Boolean)
+  if (segments.includes("vendor") && VENDORED_NOISE_DIRS.has(name)) return true
+
+  return false
 }
 
 function collectFiles(root: string): string[] {
   const files: string[] = []
-  function walk(dir: string, depth: number) {
+  function walk(dir: string, depth: number, relDir: string) {
     if (depth > MAX_DEPTH || files.length >= MAX_FILES) return
     let entries: fs.Dirent[]
     try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
     for (const entry of entries) {
       if (files.length >= MAX_FILES) return
-      if (isIgnored(entry.name)) continue
+      if (isIgnored(entry.name, relDir)) continue
       const full = path.join(dir, entry.name)
-      if (entry.isDirectory()) walk(full, depth + 1)
+      if (entry.isDirectory()) walk(full, depth + 1, path.join(relDir, entry.name))
       else if (entry.isFile() && (entry.name.endsWith(".c") || entry.name.endsWith(".h"))) {
         files.push(full)
       }
     }
   }
-  walk(root, 0)
-  return files
+  walk(root, 0, "")
+  return files.sort((a, b) => compareFileRelevance(path.relative(root, a), path.relative(root, b)))
+}
+
+function fileScope(file: string): FileScope {
+  const normalized = file.split(path.sep).join("/")
+  if (normalized === "src" || normalized.startsWith("src/")) return "src"
+  if (normalized === "vendor" || normalized.startsWith("vendor/")) return "vendor"
+  return "other"
+}
+
+function fileRelevanceScore(file: string): number {
+  const scope = fileScope(file)
+  const extensionBonus = file.endsWith(".c") ? 0 : file.endsWith(".h") ? 1 : 2
+  const scopeScore = scope === "src" ? 0 : scope === "vendor" ? 10 : 20
+  return scopeScore + extensionBonus
+}
+
+function compareFileRelevance(a: string, b: string): number {
+  return fileRelevanceScore(a) - fileRelevanceScore(b) || a.localeCompare(b)
+}
+
+function symbolRelevanceScore(symbol: Symbol): number {
+  let score = fileRelevanceScore(symbol.file)
+  if (symbol.kind === "function") score -= 2
+  if (symbol.kind === "global") score += 1
+  return score
+}
+
+function compareSymbols(a: Symbol, b: Symbol): number {
+  return symbolRelevanceScore(a) - symbolRelevanceScore(b)
+    || compareFileRelevance(a.file, b.file)
+    || a.startLine - b.startLine
+    || a.name.localeCompare(b.name)
+}
+
+function compareCallEdges(a: CallEdge, b: CallEdge): number {
+  return compareFileRelevance(a.file, b.file)
+    || a.line - b.line
+    || a.caller.localeCompare(b.caller)
+    || a.callee.localeCompare(b.callee)
+}
+
+function compareReferences(a: { file: string; line: number }, b: { file: string; line: number }): number {
+  return compareFileRelevance(a.file, b.file) || a.line - b.line
+}
+
+function bestSymbolMatch(symbols: Symbol[], preferredKind?: SymbolKind): Symbol | undefined {
+  const candidates = preferredKind ? symbols.filter((symbol) => symbol.kind === preferredKind) : symbols
+  const pool = candidates.length > 0 ? candidates : symbols
+  return [...pool].sort(compareSymbols)[0]
 }
 
 function cachePath(root: string): string {
@@ -545,11 +606,11 @@ function listSymbols(index: ProjectIndex, kind?: string, file?: string): Symbol[
   if (kind && kind !== "all") {
     results = results.filter(s => s.kind === kind)
   }
-  return results.sort((a, b) => a.name.localeCompare(b.name))
+  return results.sort((a, b) => compareSymbols(a, b) || a.name.localeCompare(b.name))
 }
 
 function lookup(index: ProjectIndex, name: string): Symbol[] {
-  return index.nameIndex[name] ?? []
+  return [...(index.nameIndex[name] ?? [])].sort(compareSymbols)
 }
 
 function search(index: ProjectIndex, query: string): Symbol[] {
@@ -564,7 +625,7 @@ function search(index: ProjectIndex, query: string): Symbol[] {
   return results.sort((a, b) => {
     const aStarts = a.name.toLowerCase().startsWith(q) ? 0 : 1
     const bStarts = b.name.toLowerCase().startsWith(q) ? 0 : 1
-    return aStarts - bStarts || a.name.localeCompare(b.name)
+    return aStarts - bStarts || compareSymbols(a, b) || a.name.localeCompare(b.name)
   })
 }
 
@@ -572,7 +633,7 @@ function implementation(index: ProjectIndex, name: string, root: string, file?: 
   if (!name) return null
   const matches = lookup(index, name)
   if (matches.length === 0) return null
-  let sym: Symbol | undefined = matches.length === 1 ? matches[0] : matches.find(s => s.kind === "function")
+  let sym: Symbol | undefined = matches.length === 1 ? matches[0] : bestSymbolMatch(matches, "function")
   if (file) sym = matches.find(s => s.file === file) ?? sym
   if (!sym) return null
 
@@ -608,7 +669,7 @@ function callers(index: ProjectIndex, name: string, file?: string): CallEdge[] {
       if (c.callee === name) results.push(c)
     }
   }
-  return results.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+  return results.sort(compareCallEdges)
 }
 
 function callees(index: ProjectIndex, name: string): CallEdge[] {
@@ -619,7 +680,7 @@ function callees(index: ProjectIndex, name: string): CallEdge[] {
       if (c.caller === name) results.push(c)
     }
   }
-  return results.sort((a, b) => a.callee.localeCompare(b.callee))
+  return results.sort((a, b) => compareCallEdges(a, b) || a.callee.localeCompare(b.callee))
 }
 
 function callchain(index: ProjectIndex, name: string, maxDepth = 5): {
@@ -676,23 +737,31 @@ function projectOverview(index: ProjectIndex): string {
   const cFiles = files.filter(f => f.endsWith(".c"))
   const hFiles = files.filter(f => f.endsWith(".h"))
   const allSyms = Object.values(index.files).flatMap(f => f.symbols)
+  const srcFiles = files.filter((file) => fileScope(file) === "src")
+  const vendorFiles = files.filter((file) => fileScope(file) === "vendor")
+  const otherFiles = files.length - srcFiles.length - vendorFiles.length
   const byKind = new Map<string, number>()
   for (const s of allSyms) {
     byKind.set(s.kind, (byKind.get(s.kind) ?? 0) + 1)
   }
 
   const mains = allSyms.filter(s => s.name === "main" && s.kind === "function")
-  const entryPoints = mains.map(m => `${m.file}:${m.startLine}`)
+  const preferredMains = mains.filter((symbol) => fileScope(symbol.file) === "src")
+  const shownMains = preferredMains.length > 0 ? preferredMains : mains
 
   const lines: string[] = []
   lines.push(`Project: ${index.projectRoot.split("/").pop()}`)
   lines.push(`Files: ${files.length} total (${cFiles.length} .c, ${hFiles.length} .h)`)
+  lines.push(`Layout: ${srcFiles.length} src/, ${vendorFiles.length} vendor/, ${otherFiles} other`)
   lines.push(`Symbols: ${allSyms.length} total`)
   for (const [kind, count] of [...byKind.entries()].sort((a, b) => b[1] - a[1])) {
     lines.push(`  ${kind}: ${count}`)
   }
-  if (entryPoints.length > 0) {
-    lines.push(`Entry points: ${entryPoints.join(", ")}`)
+  if (shownMains.length > 0) {
+    lines.push(`Entry points: ${shownMains.map(m => `${m.file}:${m.startLine}`).join(", ")}`)
+  }
+  if (preferredMains.length > 0 && mains.length > preferredMains.length) {
+    lines.push(`Vendor entry points indexed: ${mains.length - preferredMains.length}`)
   }
   return lines.join("\n")
 }
@@ -764,6 +833,17 @@ function formatSymbols(syms: Symbol[], verbose = false): string {
   return lines.join("\n")
 }
 
+function summarizeScopes(symbols: Symbol[]): string | null {
+  const srcCount = symbols.filter((symbol) => fileScope(symbol.file) === "src").length
+  const vendorCount = symbols.filter((symbol) => fileScope(symbol.file) === "vendor").length
+  const otherCount = symbols.length - srcCount - vendorCount
+  const parts: string[] = []
+  if (srcCount > 0) parts.push(`${srcCount} in src/`)
+  if (vendorCount > 0) parts.push(`${vendorCount} in vendor/`)
+  if (otherCount > 0) parts.push(`${otherCount} elsewhere`)
+  return parts.length > 0 ? `Matches: ${parts.join(", ")}` : null
+}
+
 function formatCallEdge(e: CallEdge): string {
   return `  ${e.file}:${e.line}  ${e.caller}() -> ${e.callee}()`
 }
@@ -796,7 +876,7 @@ function findReferences(root: string, index: ProjectIndex, name: string, file?: 
     } catch { /* skip */ }
   }
   
-  return results.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line)
+  return results.sort(compareReferences)
 }
 
 function formatReference(ref: { file: string; line: number; text: string }): string {
@@ -841,7 +921,9 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
         execute: async (args) => {
           const syms = lookup(idx, args.name)
           if (syms.length === 0) return `Symbol '${args.name}' not found.`
-          return formatSymbols(syms, true)
+          const scopeSummary = summarizeScopes(syms)
+          const details = formatSymbols(syms, true)
+          return scopeSummary ? `${scopeSummary}\n\n${details}` : details
         },
       }),
 
@@ -853,7 +935,9 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
         execute: async (args) => {
           const syms = search(idx, args.query)
           if (syms.length === 0) return `No symbols matching '${args.query}'.`
-          return formatSymbols(syms)
+          const scopeSummary = summarizeScopes(syms)
+          const details = formatSymbols(syms)
+          return scopeSummary ? `${scopeSummary}\n\n${details}` : details
         },
       }),
 
