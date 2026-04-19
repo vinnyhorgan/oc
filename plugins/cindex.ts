@@ -22,6 +22,7 @@ interface Symbol {
   kind: SymbolKind
   isDefinition: boolean
   isInternal: boolean
+  isTypedefAnon?: boolean
   file: string
   startLine: number
   endLine: number
@@ -77,6 +78,7 @@ interface ProjectIndex {
 }
 
 type FileScope = "src" | "vendor" | "other"
+type ScopeFilter = "src" | "local" | "vendor" | "all"
 
 // ── Cache ──────────────────────────────────────────────────────────────────
 
@@ -152,6 +154,18 @@ function fileScope(file: string): FileScope {
   if (normalized === "src" || normalized.startsWith("src/")) return "src"
   if (normalized === "vendor" || normalized.startsWith("vendor/")) return "vendor"
   return "other"
+}
+
+function scopeMatches(file: string, scope: ScopeFilter): boolean {
+  if (scope === "all") return true
+  const fs = fileScope(file)
+  if (scope === "src") return fs === "src"
+  if (scope === "vendor") return fs === "vendor"
+  return fs !== "vendor"
+}
+
+function defaultScope(index: ProjectIndex): ScopeFilter {
+  return Object.keys(index.files).some(f => fileScope(f) === "vendor") ? "local" : "all"
 }
 
 function fileRelevanceScore(file: string): number {
@@ -542,7 +556,9 @@ function parseFile(source: string, relFile: string): ParseResult {
     const structNode = m.captures[1]!.node
     const name = m.captures[2]!.node.text
     if (!syms.some(s => s.kind === "struct" && s.name === name)) {
-      syms.push(makeSym(name, "struct", relFile, structNode))
+      const sym = makeSym(name, "struct", relFile, structNode)
+      sym.isTypedefAnon = true
+      syms.push(sym)
     }
   }
 
@@ -797,32 +813,69 @@ async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
 
 // ── Query Functions ────────────────────────────────────────────────────────
 
-function listSymbols(index: ProjectIndex, kind?: string, file?: string): Symbol[] {
+function listSymbols(index: ProjectIndex, kind?: string, file?: string, scope?: ScopeFilter, dir?: string, visibility?: string): Symbol[] {
   let results: Symbol[] = []
+  const effectiveScope = scope ?? defaultScope(index)
   if (file) {
     const info = index.files[file]
     if (info) results = [...info.symbols]
+  } else if (dir) {
+    const prefix = dir.endsWith("/") ? dir : dir + "/"
+    for (const [relFile, info] of Object.entries(index.files)) {
+      if (relFile === dir || relFile.startsWith(prefix)) {
+        if (!scopeMatches(relFile, effectiveScope)) continue
+        results.push(...info.symbols)
+      }
+    }
   } else {
-    for (const info of Object.values(index.files)) {
+    for (const [relFile, info] of Object.entries(index.files)) {
+      if (!scopeMatches(relFile, effectiveScope)) continue
       results.push(...info.symbols)
     }
   }
   if (kind && kind !== "all") {
     results = results.filter(s => s.kind === kind)
   }
+  if (visibility === "static") {
+    results = results.filter(s => s.isInternal)
+  } else if (visibility === "exported") {
+    results = results.filter(s => !s.isInternal)
+  }
   return results.sort((a, b) => compareSymbols(a, b) || a.name.localeCompare(b.name))
 }
 
-function lookup(index: ProjectIndex, name: string): Symbol[] {
-  return [...(index.nameIndex[name] ?? [])].sort(compareSymbols)
+function declarationsIn(index: ProjectIndex, file: string): Symbol[] {
+  const info = index.files[file]
+  if (!info) return []
+  const localDefs = new Set(info.symbols.filter(s => s.isDefinition).map(s => s.name))
+  const seen = new Set<string>()
+  const results: Symbol[] = []
+  for (const ref of info.references) {
+    if (localDefs.has(ref.name) || seen.has(ref.name)) continue
+    const defs = (index.nameIndex[ref.name] ?? []).filter(s => s.isDefinition)
+    if (defs.length > 0) {
+      seen.add(ref.name)
+      results.push(bestSymbolMatch(defs) ?? defs[0]!)
+    }
+  }
+  return results
 }
 
-function search(index: ProjectIndex, query: string): Symbol[] {
+function lookup(index: ProjectIndex, name: string, file?: string): Symbol[] {
+  let syms = [...(index.nameIndex[name] ?? [])]
+  if (file) syms = syms.filter(s => s.file === file)
+  return syms.sort(compareSymbols)
+}
+
+function search(index: ProjectIndex, query: string, scope?: ScopeFilter, kind?: string): Symbol[] {
   if (!query) return []
+  const effectiveScope = scope ?? defaultScope(index)
   const q = query.toLowerCase()
   const results: Symbol[] = []
-  for (const info of Object.values(index.files)) {
+  for (const [relFile, info] of Object.entries(index.files)) {
+    if (!scopeMatches(relFile, effectiveScope)) continue
     for (const s of info.symbols) {
+      if (kind && kind !== "all" && s.kind !== kind) continue
       if (s.name.toLowerCase().includes(q)) results.push(s)
     }
   }
@@ -936,10 +989,50 @@ function callchain(index: ProjectIndex, name: string, file: string | undefined, 
   return { directCallers, directCallees, transitiveCallers, transitiveCallees }
 }
 
+function callTree(index: ProjectIndex, name: string, file?: string, maxDepth = 4): string {
+  const exists = lookup(index, name).some(s => s.kind === "function" && (!file || s.file === file))
+    || Object.values(index.files).some(info => info.calls.some(c =>
+      functionKeyMatches(c.caller, name, file) || functionKeyMatches(c.callee, name, file),
+    ))
+  if (!exists) return `Function '${name}' not found in index.`
+
+  const lines: string[] = [name]
+  const seen = new Set<string>()
+  seen.add(name)
+
+  function walk(fn: string, depth: number, inFile?: string) {
+    if (depth >= maxDepth) return
+    const edges = callees(index, fn, inFile)
+    for (const e of edges) {
+      if (seen.has(e.callee)) {
+        lines.push("  ".repeat(depth + 1) + `${e.callee} (see above)`)
+        continue
+      }
+      seen.add(e.callee)
+      lines.push("  ".repeat(depth + 1) + `${e.callee}  [${e.file}:${e.line}]`)
+      walk(e.callee, depth + 1)
+    }
+  }
+
+  walk(name, 0, file)
+  return lines.join("\n")
+}
+
 function includes(index: ProjectIndex, file: string): IncludeEntry[] {
   const info = index.files[file]
   if (!info) return []
   return info.includes
+}
+
+function includesInDir(index: ProjectIndex, dir: string): Map<string, IncludeEntry[]> {
+  const prefix = dir.endsWith("/") ? dir : dir + "/"
+  const result = new Map<string, IncludeEntry[]>()
+  for (const [relFile, info] of Object.entries(index.files)) {
+    if (relFile === dir || relFile.startsWith(prefix)) {
+      if (info.includes.length > 0) result.set(relFile, info.includes)
+    }
+  }
+  return result
 }
 
 function projectOverview(index: ProjectIndex): string {
@@ -982,12 +1075,22 @@ function projectOverview(index: ProjectIndex): string {
   return lines.join("\n")
 }
 
-function readFileContent(index: ProjectIndex, root: string, file: string): string | null {
+function readFileContent(index: ProjectIndex, root: string, file: string, offset?: number, limit?: number): string | null {
   const resolved = resolveProjectFile(root, file)
   if (!resolved || !resolved.rel.endsWith(".c") && !resolved.rel.endsWith(".h")) return null
   if (!index.files[resolved.rel] && !fs.existsSync(resolved.abs)) return null
   try {
-    return fs.readFileSync(resolved.abs, "utf-8")
+    const full = fs.readFileSync(resolved.abs, "utf-8")
+    const lines = full.split("\n")
+    const start = Math.max(1, offset ?? 1) - 1
+    const end = limit != null ? Math.min(start + limit, lines.length) : lines.length
+    const slice = lines.slice(start, end).map((l, i) => `${start + i + 1}: ${l}`).join("\n")
+    let warning = ""
+    if (offset == null && limit == null && lines.length > 500) {
+      warning = `[Warning: file has ${lines.length} lines. Showing first 500. Use offset/limit to read more.]\n\n`
+      return warning + lines.slice(0, 500).map((l, i) => `${i + 1}: ${l}`).join("\n")
+    }
+    return slice
   } catch {
     return null
   }
@@ -1026,12 +1129,16 @@ function createLogger(client: unknown): Logger {
 
 function symBrief(s: Symbol): string {
   const kindLabel = s.isDefinition ? s.kind : `${s.kind} decl`
-  return `  ${kindLabel.padEnd(8)} ${s.file}:${s.startLine}  ${s.signature}`
+  const prefix = s.isInternal ? "[static] " : ""
+  const suffix = s.isTypedefAnon ? " (typedef'd)" : ""
+  return `  ${prefix}${kindLabel.padEnd(8)} ${s.file}:${s.startLine}  ${s.signature}${suffix}`
 }
 
 function symDetail(s: Symbol): string {
   const suffix = s.isDefinition ? "" : " (declaration)"
-  return `${s.kind} ${s.name}${suffix}\n  file: ${s.file}:${s.startLine}-${s.endLine}\n  signature: ${s.signature}`
+  const vis = s.isInternal ? "\n  visibility: static" : ""
+  const td = s.isTypedefAnon ? "\n  note: anonymous struct exposed via typedef" : ""
+  return `${s.kind} ${s.name}${suffix}\n  file: ${s.file}:${s.startLine}-${s.endLine}\n  signature: ${s.signature}${vis}${td}`
 }
 
 function formatSymbols(syms: Symbol[], verbose = false): string {
@@ -1066,12 +1173,14 @@ function formatCallEdge(e: CallEdge): string {
   return `  ${e.file}:${e.line}  ${displayFunctionKey(e.caller)} -> ${displayFunctionKey(e.callee)}`
 }
 
-function findReferences(index: ProjectIndex, name: string, file?: string): { file: string; line: number; text: string }[] {
+function findReferences(index: ProjectIndex, name: string, file?: string, scope?: ScopeFilter): { file: string; line: number; text: string }[] {
   if (!name) return []
+  const effectiveScope = scope ?? defaultScope(index)
   const results: { file: string; line: number; text: string }[] = []
   const files = file ? [file] : Object.keys(index.files)
 
   for (const relFile of files) {
+    if (!scopeMatches(relFile, effectiveScope)) continue
     const info = index.files[relFile]
     if (!info) continue
     for (const ref of info.references) {
@@ -1106,15 +1215,27 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
   return {
     tool: {
       c_symbols: tool({
-        description: "List C symbols (functions, structs, enums, typedefs, macros, globals) in the project. Filter by kind and/or file.",
+        description: "List C symbols (functions, structs, enums, typedefs, macros, globals) in the project. Filter by kind, file, scope, dir, and/or visibility. Use declarations_in to show symbols referenced in a header but defined elsewhere (API surface). Default scope is 'local' (excludes vendor/) when vendor files exist.",
         args: {
           kind: tool.schema.enum(["function", "struct", "enum", "typedef", "macro", "global", "all"]).optional().describe("Filter by symbol kind"),
           file: tool.schema.string().optional().describe("Relative file path to filter"),
+          scope: tool.schema.enum(["src", "local", "vendor", "all"]).optional().describe("Filter by file scope: src (src/ only), local (non-vendor, default), vendor (vendor/ only), all"),
+          dir: tool.schema.string().optional().describe("Directory prefix to filter files (e.g. 'src/core')"),
+          visibility: tool.schema.enum(["static", "exported", "all"]).optional().describe("Filter by visibility: static (file-local only), exported (non-static), all"),
+          declarations_in: tool.schema.string().optional().describe("Header file path: show symbols referenced in this header but defined elsewhere"),
         },
         execute: async (args) => {
+          if (args.declarations_in) {
+            const validated = validateIndexedFile(root, args.declarations_in)
+            if (validated.error) return validated.error
+            const file = validated.file ?? args.declarations_in
+            let syms = declarationsIn(idx, file)
+            if (args.kind && args.kind !== "all") syms = syms.filter(s => s.kind === args.kind)
+            return formatSymbols(syms)
+          }
           const validated = validateIndexedFile(root, args.file)
           if (validated.error) return validated.error
-          const syms = listSymbols(idx, args.kind, validated.file)
+          const syms = listSymbols(idx, args.kind, validated.file, args.scope, args.dir, args.visibility)
           return formatSymbols(syms)
         },
       }),
@@ -1123,9 +1244,12 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
         description: "Look up a C symbol by exact name. Returns signature, file, and line range.",
         args: {
           name: tool.schema.string().describe("Exact symbol name"),
+          file: tool.schema.string().optional().describe("Disambiguate if symbol exists in multiple files"),
         },
         execute: async (args) => {
-          const syms = lookup(idx, args.name)
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
+          const syms = lookup(idx, args.name, validated.file)
           if (syms.length === 0) return `Symbol '${args.name}' not found.`
           const scopeSummary = summarizeScopes(syms)
           const details = formatSymbols(syms, true)
@@ -1134,12 +1258,14 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
       }),
 
       c_search: tool({
-        description: "Search C symbols by substring. Prefix matches are ranked first.",
+        description: "Search C symbols by substring. Prefix matches are ranked first. Default scope is 'local' (excludes vendor/) when vendor files exist.",
         args: {
           query: tool.schema.string().describe("Search query (case-insensitive substring)"),
+          scope: tool.schema.enum(["src", "local", "vendor", "all"]).optional().describe("Filter by file scope: src, local (default), vendor, all"),
+          kind: tool.schema.enum(["function", "struct", "enum", "typedef", "macro", "global"]).optional().describe("Filter by symbol kind"),
         },
         execute: async (args) => {
-          const syms = search(idx, args.query)
+          const syms = search(idx, args.query, args.scope, args.kind)
           if (syms.length === 0) return `No symbols matching '${args.query}'.`
           const scopeSummary = summarizeScopes(syms)
           const details = formatSymbols(syms)
@@ -1207,7 +1333,7 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
       }),
 
       c_callchain: tool({
-        description: "Get the transitive indexed call chain of a C function using direct identifier call edges.",
+        description: "Get the transitive indexed call chain of a C function using direct identifier call edges. Default max_depth is 5.",
         args: {
           name: tool.schema.string().describe("Function name"),
           file: tool.schema.string().optional().describe("Disambiguate static functions by file"),
@@ -1242,12 +1368,38 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
         },
       }),
 
-      c_includes: tool({
-        description: "List #include directives for a C file.",
+      c_call_tree: tool({
+        description: "Show an indented BFS call tree starting from a function. Default max_depth is 4.",
         args: {
-          file: tool.schema.string().describe("Relative file path"),
+          name: tool.schema.string().describe("Function name"),
+          file: tool.schema.string().optional().describe("Disambiguate static functions by file"),
+          max_depth: tool.schema.number().optional().describe("Max recursion depth (default: 4)"),
         },
         execute: async (args) => {
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
+          return callTree(idx, args.name, validated.file, args.max_depth ?? 4)
+        },
+      }),
+
+      c_includes: tool({
+        description: "List #include directives for a C file or all files in a directory.",
+        args: {
+          file: tool.schema.string().optional().describe("Relative file path"),
+          dir: tool.schema.string().optional().describe("Directory prefix to list includes for all matching files"),
+        },
+        execute: async (args) => {
+          if (args.dir) {
+            const map = includesInDir(idx, args.dir)
+            if (map.size === 0) return `No indexed files found under '${args.dir}'.`
+            const parts: string[] = []
+            for (const [file, incs] of map) {
+              const lines = incs.map(i => `  ${i.isSystem ? "<system>" : "\"local\""}  ${i.path}`)
+              parts.push(`Includes in ${file}:\n${lines.join("\n")}`)
+            }
+            return parts.join("\n\n")
+          }
+          if (!args.file) return `Provide either 'file' or 'dir' argument.`
           const validated = validateIndexedFile(root, args.file)
           if (validated.error) return validated.error
           const file = validated.file
@@ -1271,14 +1423,16 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
       }),
 
       c_file: tool({
-        description: "Read the full content of a C source or header file in the project.",
+        description: "Read the full content of a C source or header file in the project. Files over 500 lines are capped unless limit is specified.",
         args: {
           file: tool.schema.string().describe("Relative file path"),
+          offset: tool.schema.number().optional().describe("Starting line number (1-indexed, default: 1)"),
+          limit: tool.schema.number().optional().describe("Max number of lines to return"),
         },
         execute: async (args) => {
           const validated = validateIndexedFile(root, args.file)
           if (validated.error) return validated.error
-          let content = readFileContent(idx, root, args.file)
+          let content = readFileContent(idx, root, args.file, args.offset, args.limit)
           if (!content) {
             return `File '${args.file}' not found in project.`
           }
@@ -1287,17 +1441,18 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
       }),
 
       c_references: tool({
-        description: "Find all indexed references to a C symbol (functions, variables, types, macros) across the project, including preprocessor directive uses.",
+        description: "Find all indexed references to a C symbol (functions, variables, types, macros) across the project, including preprocessor directive uses. Default scope is 'local' (excludes vendor/) when vendor files exist.",
         args: {
           name: tool.schema.string().describe("Symbol name to find references for"),
           file: tool.schema.string().optional().describe("Restrict search to a file"),
           max_results: tool.schema.number().optional().describe("Max references to return (default: 100)"),
+          scope: tool.schema.enum(["src", "local", "vendor", "all"]).optional().describe("Filter by file scope: src, local (default), vendor, all"),
         },
         execute: async (args) => {
           const maxResults = args.max_results ?? 100
           const validated = validateIndexedFile(root, args.file)
           if (validated.error) return validated.error
-          const refs = findReferences(idx, args.name, validated.file)
+          const refs = findReferences(idx, args.name, validated.file, args.scope)
           if (refs.length === 0) return `No references found for '${args.name}'.`
           const truncated = refs.length > maxResults
           const shown = refs.slice(0, maxResults)

@@ -532,7 +532,7 @@ describe("cindex plugin", () => {
     })
 
     const hooks = await createPlugin(root)
-    const output = await runTool(hooks, root, "c_search", { query: "kri" })
+    const output = await runTool(hooks, root, "c_search", { query: "kri", scope: "all" })
 
     expect(output).toContain("Matches: 1 in src/, 2 in vendor/")
     expect(output.indexOf("src/app.c:1")).toBeLessThan(output.indexOf("vendor/lib/kri_draw.c:1"))
@@ -683,5 +683,239 @@ describe("cindex plugin", () => {
     expect(overview).toContain("Files: 1 total")
     expect(overview).toContain("Index coverage limited: traversal stopped at max depth 8")
     expect(hidden).toContain("not found")
+  })
+
+  test("scope filtering in c_symbols excludes vendor by default", async () => {
+    const root = createRoot("cindex-scope-symbols")
+    writeProject(root, {
+      "src/app.c": "int app_fn(void) { return 1; }\n",
+      "vendor/lib.c": "int vend_fn(void) { return 2; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const localResult = await runTool(hooks, root, "c_symbols", {})
+    expect(localResult).toContain("app_fn")
+    expect(localResult).not.toContain("vend_fn")
+
+    const allResult = await runTool(hooks, root, "c_symbols", { scope: "all" })
+    expect(allResult).toContain("app_fn")
+    expect(allResult).toContain("vend_fn")
+
+    const vendorResult = await runTool(hooks, root, "c_symbols", { scope: "vendor" })
+    expect(vendorResult).not.toContain("app_fn")
+    expect(vendorResult).toContain("vend_fn")
+
+    const srcResult = await runTool(hooks, root, "c_symbols", { scope: "src" })
+    expect(srcResult).toContain("app_fn")
+    expect(srcResult).not.toContain("vend_fn")
+  })
+
+  test("scope filtering in c_search excludes vendor by default", async () => {
+    const root = createRoot("cindex-scope-search")
+    writeProject(root, {
+      "src/app.c": "int draw(void) { return 1; }\n",
+      "vendor/lib.c": "int draw_vendor(void) { return 2; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const localResult = await runTool(hooks, root, "c_search", { query: "draw" })
+    expect(localResult).toContain("draw")
+    expect(localResult).not.toContain("draw_vendor")
+
+    const allResult = await runTool(hooks, root, "c_search", { query: "draw", scope: "all" })
+    expect(allResult).toContain("draw")
+    expect(allResult).toContain("draw_vendor")
+  })
+
+  test("scope filtering in c_references excludes vendor by default", async () => {
+    const root = createRoot("cindex-scope-refs")
+    writeProject(root, {
+      "src/app.c": "int helper(void);\nint app_fn(void) { return helper(); }\n",
+      "vendor/lib.c": "int helper(void);\nint vend_fn(void) { return helper(); }\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const localResult = await runTool(hooks, root, "c_references", { name: "helper" })
+    expect(localResult).toContain("src/app.c")
+    expect(localResult).not.toContain("vendor/lib.c")
+
+    const allResult = await runTool(hooks, root, "c_references", { name: "helper", scope: "all" })
+    expect(allResult).toContain("src/app.c")
+    expect(allResult).toContain("vendor/lib.c")
+  })
+
+  test("scope defaults to all when no vendor files exist", async () => {
+    const root = createRoot("cindex-scope-no-vendor")
+    writeProject(root, {
+      "app.c": "int my_fn(void) { return 1; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_symbols", {})
+    expect(result).toContain("my_fn")
+  })
+
+  test("dir filter restricts symbols to a directory prefix", async () => {
+    const root = createRoot("cindex-dir-filter")
+    writeProject(root, {
+      "src/core/main.c": "int core_fn(void) { return 1; }\n",
+      "src/util/helper.c": "int util_fn(void) { return 2; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const coreResult = await runTool(hooks, root, "c_symbols", { dir: "src/core" })
+    expect(coreResult).toContain("core_fn")
+    expect(coreResult).not.toContain("util_fn")
+
+    const utilResult = await runTool(hooks, root, "c_symbols", { dir: "src/util" })
+    expect(utilResult).toContain("util_fn")
+    expect(utilResult).not.toContain("core_fn")
+  })
+
+  test("visibility filter shows only static or exported symbols", async () => {
+    const root = createRoot("cindex-visibility")
+    writeProject(root, {
+      "app.c": [
+        "static int private_fn(void) { return 1; }",
+        "int public_fn(void) { return 2; }",
+        "",
+      ].join("\n"),
+    })
+
+    const hooks = await createPlugin(root)
+
+    const staticResult = await runTool(hooks, root, "c_symbols", { visibility: "static" })
+    expect(staticResult).toContain("private_fn")
+    expect(staticResult).not.toContain("public_fn")
+
+    const exportedResult = await runTool(hooks, root, "c_symbols", { visibility: "exported" })
+    expect(exportedResult).toContain("public_fn")
+    expect(exportedResult).not.toContain("private_fn")
+  })
+
+  test("symBrief shows [static] prefix for static symbols", async () => {
+    const root = createRoot("cindex-static-label")
+    writeProject(root, {
+      "app.c": [
+        "static int helper(void) { return 1; }",
+        "int main(void) { return helper(); }",
+        "",
+      ].join("\n"),
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_symbols", {})
+    expect(result).toContain("[static]")
+  })
+
+  test("c_lookup file param disambiguates symbols", async () => {
+    const root = createRoot("cindex-lookup-file")
+    writeProject(root, {
+      "src/a.c": "int dup_fn(void) { return 1; }\n",
+      "src/b.c": "int dup_fn(void) { return 2; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const allResult = await runTool(hooks, root, "c_lookup", { name: "dup_fn" })
+    expect(allResult).toContain("src/a.c")
+    expect(allResult).toContain("src/b.c")
+
+    const filteredResult = await runTool(hooks, root, "c_lookup", { name: "dup_fn", file: "src/b.c" })
+    expect(filteredResult).toContain("src/b.c")
+    expect(filteredResult).not.toContain("src/a.c")
+  })
+
+  test("c_file shows warning and caps at 500 lines", async () => {
+    const root = createRoot("cindex-file-cap")
+    const lines = Array.from({ length: 600 }, (_, i) => `int line_${i}(void) { return ${i}; }`)
+    writeProject(root, {
+      "src/big.c": lines.join("\n") + "\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_file", { file: "src/big.c" })
+    expect(result).toContain("Warning: file has")
+    expect(result).toContain("500: ")
+    expect(result).not.toContain("501: ")
+  })
+
+  test("c_file offset and limit work together", async () => {
+    const root = createRoot("cindex-file-slice")
+    const lines = Array.from({ length: 10 }, (_, i) => `int line_${i}(void) { return ${i}; }`)
+    writeProject(root, {
+      "src/small.c": lines.join("\n") + "\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_file", { file: "src/small.c", offset: 3, limit: 2 })
+    expect(result).toContain("3: ")
+    expect(result).toContain("4: ")
+    expect(result).not.toContain("5: ")
+    expect(result).not.toContain("2: ")
+  })
+
+  test("declarations_in shows symbols referenced in header but defined elsewhere", async () => {
+    const root = createRoot("cindex-decl-in")
+    writeProject(root, {
+      "src/api.h": "void my_func(int x);\nstruct MyStruct;\n",
+      "src/api.c": "#include \"api.h\"\nvoid my_func(int x) { }\nstruct MyStruct { int field; };\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_symbols", { declarations_in: "src/api.h" })
+    expect(result).toContain("my_func")
+    expect(result).toContain("MyStruct")
+  })
+
+  test("c_includes dir lists includes for all files in directory", async () => {
+    const root = createRoot("cindex-includes-dir")
+    writeProject(root, {
+      "src/a.c": "#include <stdio.h>\n#include \"b.h\"\nint a(void) { return 1; }\n",
+      "src/b.c": "#include \"b.h\"\nint b(void) { return 2; }\n",
+      "src/b.h": "int a(void);\nint b(void);\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_includes", { dir: "src" })
+    expect(result).toContain("src/a.c")
+    expect(result).toContain("src/b.c")
+    expect(result).not.toContain("src/b.h")
+  })
+
+  test("typedef'd anonymous structs are annotated", async () => {
+    const root = createRoot("cindex-typedef-anon")
+    writeProject(root, {
+      "src/types.h": "typedef struct { int x; int y; } Point;\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_symbols", { file: "src/types.h", kind: "struct" })
+    expect(result).toContain("typedef'd")
+  })
+
+  test("c_call_tree shows indented call tree", async () => {
+    const root = createRoot("cindex-call-tree")
+    writeProject(root, {
+      "src/main.c": "int main(void) { foo(); return 0; }\nvoid foo(void) { bar(); baz(); }\nvoid bar(void) { qux(); }\nvoid baz(void) { }\nvoid qux(void) { }\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_call_tree", { name: "foo" })
+    expect(result).toContain("foo")
+    expect(result).toContain("  bar")
+    expect(result).toContain("  baz")
   })
 })
