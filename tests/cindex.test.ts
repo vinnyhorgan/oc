@@ -176,6 +176,38 @@ describe("cindex plugin", () => {
       const lookup = await runTool(hooks, root, "c_lookup", { name })
       expect(lookup).toContain(`global ${name}`)
     }
+
+    expect(await runTool(hooks, root, "c_lookup", { name: "a" })).toContain("global a (declaration)")
+    expect(await runTool(hooks, root, "c_lookup", { name: "c" })).not.toContain("global c (declaration)")
+  })
+
+  test("distinguishes forward declarations from real struct and enum definitions", async () => {
+    const root = createRoot("cindex-forward-decls")
+    writeProject(root, {
+      "src/types.h": [
+        "struct Foo;",
+        "enum Mode;",
+        "struct Foo { int value; };",
+        "enum Mode { MODE_A = 1 };",
+        "",
+      ].join("\n"),
+    })
+
+    const hooks = await createPlugin(root)
+    const foo = await runTool(hooks, root, "c_lookup", { name: "Foo" })
+    const mode = await runTool(hooks, root, "c_lookup", { name: "Mode" })
+    const fooImpl = await runTool(hooks, root, "c_impl", { name: "Foo" })
+    const modeImpl = await runTool(hooks, root, "c_impl", { name: "Mode" })
+
+    expect(foo).toContain("struct Foo\n  file: src/types.h:3-3")
+    expect(foo).toContain("struct Foo (declaration)\n  file: src/types.h:1-1")
+    expect(fooImpl).toContain("src/types.h:3")
+    expect(fooImpl).toContain("struct Foo { int value; }")
+
+    expect(mode).toContain("enum Mode\n  file: src/types.h:4-4")
+    expect(mode).toContain("enum Mode (declaration)\n  file: src/types.h:2-2")
+    expect(modeImpl).toContain("src/types.h:4")
+    expect(modeImpl).toContain("enum Mode { MODE_A = 1 }")
   })
 
   test("extracts struct fields with pointers arrays and function pointers", async () => {
@@ -399,9 +431,21 @@ describe("cindex plugin", () => {
 
     const hooks = await createPlugin(root)
     const fileOutput = await runTool(hooks, root, "c_file", { file: "../etc/passwd" })
+    const symbolsOutput = await runTool(hooks, root, "c_symbols", { file: "../etc/passwd" })
+    const implOutput = await runTool(hooks, root, "c_impl", { name: "main", file: "../etc/passwd" })
+    const callersOutput = await runTool(hooks, root, "c_callers", { name: "main", file: "../etc/passwd" })
+    const calleesOutput = await runTool(hooks, root, "c_callees", { name: "main", file: "../etc/passwd" })
+    const callchainOutput = await runTool(hooks, root, "c_callchain", { name: "main", file: "../etc/passwd" })
+    const includesOutput = await runTool(hooks, root, "c_includes", { file: "../etc/passwd" })
     const refOutput = await runTool(hooks, root, "c_references", { name: "main", file: "../etc/passwd" })
 
-    expect(fileOutput).toBe("File '../etc/passwd' not found in project.")
+    expect(fileOutput).toBe("File '../etc/passwd' is outside the project root.")
+    expect(symbolsOutput).toBe("File '../etc/passwd' is outside the project root.")
+    expect(implOutput).toBe("File '../etc/passwd' is outside the project root.")
+    expect(callersOutput).toBe("File '../etc/passwd' is outside the project root.")
+    expect(calleesOutput).toBe("File '../etc/passwd' is outside the project root.")
+    expect(callchainOutput).toBe("File '../etc/passwd' is outside the project root.")
+    expect(includesOutput).toBe("File '../etc/passwd' is outside the project root.")
     expect(refOutput).toBe("File '../etc/passwd' is outside the project root.")
   })
 
@@ -540,6 +584,27 @@ describe("cindex plugin", () => {
     expect(refs).not.toContain("main.c:4")
   })
 
+  test("references include macro uses in preprocessor directives", async () => {
+    const root = createRoot("cindex-macro-refs")
+    writeProject(root, {
+      "main.c": [
+        "#define FEATURE_FLAG 1",
+        "#ifdef FEATURE_FLAG",
+        "int helper(void) { return FEATURE_FLAG; }",
+        "#endif",
+        "",
+      ].join("\n"),
+    })
+
+    const hooks = await createPlugin(root)
+    const refs = await runTool(hooks, root, "c_references", { name: "FEATURE_FLAG" })
+
+    expect(refs).toContain("References to 'FEATURE_FLAG' (3):")
+    expect(refs).toContain("main.c:1  #define FEATURE_FLAG 1")
+    expect(refs).toContain("main.c:2  #ifdef FEATURE_FLAG")
+    expect(refs).toContain("main.c:3  int helper(void) { return FEATURE_FLAG; }")
+  })
+
   test("truncates reference output when max_results is set", async () => {
     const root = createRoot("cindex-ref-limit")
     writeProject(root, {
@@ -588,5 +653,35 @@ describe("cindex plugin", () => {
     const output = await runTool(hooks, root, "c_callchain", { name: "value" })
 
     expect(output).toBe("Function 'value' not found in index.")
+  })
+
+  test("overview reports when indexing is truncated by depth limits", async () => {
+    const root = createRoot("cindex-depth-limit")
+    const deepPath = path.join(
+      "src",
+      "d1",
+      "d2",
+      "d3",
+      "d4",
+      "d5",
+      "d6",
+      "d7",
+      "d8",
+      "d9",
+      "too_deep.c",
+    )
+
+    writeProject(root, {
+      "src/main.c": "int main(void) { return 0; }\n",
+      [deepPath]: "int hidden(void) { return 1; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+    const overview = await runTool(hooks, root, "c_overview", {})
+    const hidden = await runTool(hooks, root, "c_lookup", { name: "hidden" })
+
+    expect(overview).toContain("Files: 1 total")
+    expect(overview).toContain("Index coverage limited: traversal stopped at max depth 8")
+    expect(hidden).toContain("not found")
   })
 })

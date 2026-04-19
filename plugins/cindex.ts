@@ -66,10 +66,14 @@ interface FileInfo {
 }
 
 interface ProjectIndex {
-  version: 2
+  version: number
   projectRoot: string
   files: Record<string, FileInfo>
   nameIndex: Record<string, Symbol[]>
+  scan: {
+    hitMaxDepth: boolean
+    hitMaxFiles: boolean
+  }
 }
 
 type FileScope = "src" | "vendor" | "other"
@@ -106,14 +110,27 @@ function isIgnored(name: string, relDir = ""): boolean {
   return false
 }
 
-function collectFiles(root: string): string[] {
+function collectFiles(root: string): { files: string[]; hitMaxDepth: boolean; hitMaxFiles: boolean } {
   const files: string[] = []
+  let hitMaxDepth = false
+  let hitMaxFiles = false
+
   function walk(dir: string, depth: number, relDir: string) {
-    if (depth > MAX_DEPTH || files.length >= MAX_FILES) return
+    if (depth > MAX_DEPTH) {
+      hitMaxDepth = true
+      return
+    }
+    if (files.length >= MAX_FILES) {
+      hitMaxFiles = true
+      return
+    }
     let entries: fs.Dirent[]
     try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
     for (const entry of entries) {
-      if (files.length >= MAX_FILES) return
+      if (files.length >= MAX_FILES) {
+        hitMaxFiles = true
+        return
+      }
       if (isIgnored(entry.name, relDir)) continue
       const full = path.join(dir, entry.name)
       if (entry.isDirectory()) walk(full, depth + 1, path.join(relDir, entry.name))
@@ -123,7 +140,11 @@ function collectFiles(root: string): string[] {
     }
   }
   walk(root, 0, "")
-  return files.sort((a, b) => compareFileRelevance(path.relative(root, a), path.relative(root, b)))
+  return {
+    files: files.sort((a, b) => compareFileRelevance(path.relative(root, a), path.relative(root, b))),
+    hitMaxDepth,
+    hitMaxFiles,
+  }
 }
 
 function fileScope(file: string): FileScope {
@@ -192,8 +213,9 @@ function loadCache(root: string): ProjectIndex | null {
   try {
     const data = fs.readFileSync(cp, "utf-8")
     const idx: ProjectIndex = JSON.parse(data)
-    if (idx.version !== 2) return null
+    if (idx.version !== 2 && idx.version !== 3) return null
     if (idx.projectRoot !== root) return null
+    idx.scan ??= { hitMaxDepth: false, hitMaxFiles: false }
     idx.nameIndex = buildNameIndex(idx)
     return idx
   } catch { return null }
@@ -220,8 +242,15 @@ function normalizeIndexedFile(root: string, input?: string): string | undefined 
   return resolveProjectFile(root, input)?.rel
 }
 
+function validateIndexedFile(root: string, input?: string): { file?: string; error?: string } {
+  if (!input) return {}
+  const file = normalizeIndexedFile(root, input)
+  if (!file) return { error: `File '${input}' is outside the project root.` }
+  return { file }
+}
+
 function collectCurrentFiles(root: string): { rel: string; abs: string; mtime: number }[] {
-  return collectFiles(root).map((abs) => {
+  return collectFiles(root).files.map((abs) => {
     const rel = path.relative(root, abs)
     const stat = fs.statSync(abs)
     return { rel, abs, mtime: stat.mtimeMs }
@@ -333,6 +362,20 @@ function hasStorageClass(node: any, value: string): boolean {
   return false
 }
 
+function hasNodeKind(node: any, kind: string): boolean {
+  if (!node) return false
+  if (node.type === kind) return true
+  for (let i = 0; i < node.childCount; i++) {
+    if (hasNodeKind(node.child(i), kind)) return true
+  }
+  return false
+}
+
+function hasDefinitionBody(node: any, kind: "struct" | "enum"): boolean {
+  const bodyKind = kind === "struct" ? "field_declaration_list" : "enumerator_list"
+  return hasNodeKind(node, bodyKind)
+}
+
 function symbolKey(symbol: Pick<Symbol, "name" | "file" | "isInternal">): string {
   return symbol.isInternal ? `${symbol.file}::${symbol.name}` : symbol.name
 }
@@ -372,6 +415,41 @@ function makeSym(name: string, kind: SymbolKind, file: string, node: any, isDefi
     endByte: node.endIndex,
     signature: sig,
   }
+}
+
+function collectPreprocessorReferences(
+  source: string,
+  relFile: string,
+  seenRefs: Set<string>,
+  existingRefs: ReferenceEntry[],
+): ReferenceEntry[] {
+  const directiveKeywords = new Set([
+    "define", "undef", "if", "ifdef", "ifndef", "elif", "elifdef", "elifndef",
+    "else", "endif", "include", "include_next", "pragma", "error", "warning", "line",
+  ])
+  const refs: ReferenceEntry[] = []
+  const lines = source.split("\n")
+  const seenLines = new Set(existingRefs.map((ref) => `${ref.name}:${ref.line}:${ref.text}`))
+
+  for (let index = 0; index < lines.length; index++) {
+    const text = lines[index] ?? ""
+    const trimmed = text.trim()
+    if (!trimmed.startsWith("#")) continue
+
+    for (const match of trimmed.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)) {
+      const name = match[0]
+      if (!name || directiveKeywords.has(name)) continue
+      const lineKey = `${name}:${index + 1}:${trimmed}`
+      if (seenLines.has(lineKey)) continue
+      const key = `${name}:${index + 1}:pp:${match.index ?? 0}`
+      if (seenRefs.has(key)) continue
+      seenRefs.add(key)
+      seenLines.add(lineKey)
+      refs.push({ name, file: relFile, line: index + 1, text: trimmed })
+    }
+  }
+
+  return refs
 }
 
 function buildFieldType(typeText: string, declaratorText: string, fieldName: string): string {
@@ -439,13 +517,13 @@ function parseFile(source: string, relFile: string): ParseResult {
   for (const m of Q_STRUCT!.matches(root)) {
     const node = m.captures[0]!.node
     const name = m.captures[1]!.node.text
-    syms.push(makeSym(name, "struct", relFile, node))
+    syms.push(makeSym(name, "struct", relFile, node, hasDefinitionBody(node, "struct")))
   }
 
   for (const m of Q_ENUM!.matches(root)) {
     const node = m.captures[0]!.node
     const name = m.captures[1]!.node.text
-    syms.push(makeSym(name, "enum", relFile, node))
+    syms.push(makeSym(name, "enum", relFile, node, hasDefinitionBody(node, "enum")))
   }
 
   for (const m of Q_TYPEDEF!.matches(root)) {
@@ -457,7 +535,7 @@ function parseFile(source: string, relFile: string): ParseResult {
   for (const m of Q_TYPEDEF_ENUM!.matches(root)) {
     const enumNode = m.captures[1]!.node
     const name = m.captures[2]!.node.text
-    syms.push(makeSym(name, "enum", relFile, enumNode))
+    syms.push(makeSym(name, "enum", relFile, enumNode, hasDefinitionBody(enumNode, "enum")))
   }
 
   for (const m of Q_TYPEDEF_STRUCT!.matches(root)) {
@@ -491,7 +569,14 @@ function parseFile(source: string, relFile: string): ParseResult {
       for (const name of collectDeclaratorNames(decl)) {
         if (seenGlobals.has(name)) continue
         seenGlobals.add(name)
-        syms.push(makeSym(name, "global", relFile, child, true, hasStorageClass(child, "static")))
+        syms.push(makeSym(
+          name,
+          "global",
+          relFile,
+          child,
+          !hasStorageClass(child, "extern"),
+          hasStorageClass(child, "static"),
+        ))
       }
     }
   }
@@ -571,6 +656,7 @@ function parseFile(source: string, relFile: string): ParseResult {
       text: lines[line - 1]?.trim() ?? "",
     })
   }
+  references.push(...collectPreprocessorReferences(source, relFile, seenRefs, references))
 
   return { symbols: syms, calls, includes, references, structFields }
 }
@@ -616,10 +702,21 @@ interface CIndexer {
 }
 
 async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
-  const emptyIndex: ProjectIndex = { version: 2, projectRoot: root, files: {}, nameIndex: {} }
+  const emptyIndex: ProjectIndex = {
+    version: 3,
+    projectRoot: root,
+    files: {},
+    nameIndex: {},
+    scan: { hitMaxDepth: false, hitMaxFiles: false },
+  }
   const noopIndexer: CIndexer = { index: emptyIndex, root, updateFile: () => {} }
 
-  const files = collectCurrentFiles(root)
+  const collected = collectFiles(root)
+  const files = collected.files.map((abs) => {
+    const rel = path.relative(root, abs)
+    const stat = fs.statSync(abs)
+    return { rel, abs, mtime: stat.mtimeMs }
+  })
   if (files.length === 0) {
     await log.info("no C files found, skipping", { root })
     return noopIndexer
@@ -628,7 +725,13 @@ async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
   await ensureInit()
 
   const cached = loadCache(root)
-  const index: ProjectIndex = cached ?? { version: 2, projectRoot: root, files: {}, nameIndex: {} }
+  const index: ProjectIndex = cached ?? {
+    version: 3,
+    projectRoot: root,
+    files: {},
+    nameIndex: {},
+    scan: { hitMaxDepth: false, hitMaxFiles: false },
+  }
 
   function doParseFile(relPath: string): FileInfo | null {
     const fullPath = path.join(root, relPath)
@@ -661,12 +764,23 @@ async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
 
   function doReindex(currentFiles: { rel: string; abs: string; mtime: number }[]): void {
     index.files = {}
+    index.scan = {
+      hitMaxDepth: collected.hitMaxDepth,
+      hitMaxFiles: collected.hitMaxFiles,
+    }
     for (const file of currentFiles) {
       doParseFile(file.rel)
     }
     index.nameIndex = buildNameIndex(index)
     const symCount = Object.values(index.files).reduce((n, f) => n + f.symbols.length, 0)
-    void log.info("indexed project", { symbols: symCount, files: Object.keys(index.files).length, root })
+    void log.info("indexed project", {
+      symbols: symCount,
+      files: Object.keys(index.files).length,
+      root,
+      truncated: index.scan.hitMaxDepth || index.scan.hitMaxFiles,
+      hitMaxDepth: index.scan.hitMaxDepth,
+      hitMaxFiles: index.scan.hitMaxFiles,
+    })
     if (Object.keys(index.files).length <= MAX_FILES) saveCache(root, index)
   }
 
@@ -723,18 +837,10 @@ function implementation(index: ProjectIndex, name: string, root: string, file?: 
   if (!name) return null
   const matches = lookup(index, name)
   if (matches.length === 0) return null
-  const functionMatches = matches.filter((symbol) => symbol.kind === "function")
-  const definitionMatches = functionMatches.filter((symbol) => symbol.isDefinition)
-  let sym: Symbol | undefined = bestSymbolMatch(definitionMatches)
-    ?? bestSymbolMatch(functionMatches)
-    ?? bestSymbolMatch(matches, "function")
-  if (file) {
-    const fileMatches = matches.filter((symbol) => symbol.file === file)
-    sym = bestSymbolMatch(fileMatches.filter((symbol) => symbol.kind === "function" && symbol.isDefinition))
-      ?? bestSymbolMatch(fileMatches.filter((symbol) => symbol.kind === "function"))
-      ?? bestSymbolMatch(fileMatches)
-      ?? sym
-  }
+  const scoped = file ? matches.filter((symbol) => symbol.file === file) : matches
+  const pool = scoped.length > 0 ? scoped : matches
+  const sym = bestSymbolMatch(pool.filter((symbol) => symbol.isDefinition))
+    ?? bestSymbolMatch(pool)
   if (!sym) return null
 
   const fullPath = path.join(root, sym.file)
@@ -866,6 +972,12 @@ function projectOverview(index: ProjectIndex): string {
   }
   if (preferredMains.length > 0 && mains.length > preferredMains.length) {
     lines.push(`Vendor entry points indexed: ${mains.length - preferredMains.length}`)
+  }
+  if (index.scan.hitMaxDepth || index.scan.hitMaxFiles) {
+    const reasons: string[] = []
+    if (index.scan.hitMaxDepth) reasons.push(`max depth ${MAX_DEPTH}`)
+    if (index.scan.hitMaxFiles) reasons.push(`max files ${MAX_FILES}`)
+    lines.push(`Index coverage limited: traversal stopped at ${reasons.join(" and ")}`)
   }
   return lines.join("\n")
 }
@@ -1000,7 +1112,9 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
           file: tool.schema.string().optional().describe("Relative file path to filter"),
         },
         execute: async (args) => {
-          const syms = listSymbols(idx, args.kind, normalizeIndexedFile(root, args.file))
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
+          const syms = listSymbols(idx, args.kind, validated.file)
           return formatSymbols(syms)
         },
       }),
@@ -1040,7 +1154,9 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
           file: tool.schema.string().optional().describe("Disambiguate if symbol exists in multiple files"),
         },
         execute: async (args) => {
-          const result = implementation(idx, args.name, root, normalizeIndexedFile(root, args.file))
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
+          const result = implementation(idx, args.name, root, validated.file)
           if (!result) return `Symbol '${args.name}' not found.`
           return `${result.symbol.kind} '${result.symbol.name}' at ${result.symbol.file}:${result.symbol.startLine}\n\n${result.source}`
         },
@@ -1061,41 +1177,46 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
       }),
 
       c_callers: tool({
-        description: "Find all call sites of a C function across the project.",
+        description: "Find all indexed call sites of a C function across the project. Tracks direct identifier calls only.",
         args: {
           name: tool.schema.string().describe("Function name"),
           file: tool.schema.string().optional().describe("Restrict callers to a file and disambiguate static functions by file"),
         },
         execute: async (args) => {
-          const file = normalizeIndexedFile(root, args.file)
-          const edges = callers(idx, args.name, file, file)
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
+          const edges = callers(idx, args.name, validated.file, validated.file)
           if (edges.length === 0) return `No callers found for '${args.name}'.`
           return `Callers of '${args.name}' (${edges.length}):\n${edges.map(formatCallEdge).join("\n")}`
         },
       }),
 
       c_callees: tool({
-        description: "Find all functions called by a given function.",
+        description: "Find all indexed direct-identifier callees of a given C function.",
         args: {
           name: tool.schema.string().describe("Function name"),
           file: tool.schema.string().optional().describe("Disambiguate static functions by file"),
         },
         execute: async (args) => {
-          const edges = callees(idx, args.name, normalizeIndexedFile(root, args.file))
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
+          const edges = callees(idx, args.name, validated.file)
           if (edges.length === 0) return `No callees found for '${args.name}' or function not found.`
           return `Callees of '${args.name}' (${edges.length}):\n${edges.map(formatCallEdge).join("\n")}`
         },
       }),
 
       c_callchain: tool({
-        description: "Get the transitive call chain of a C function (who calls it and what it calls, recursively).",
+        description: "Get the transitive indexed call chain of a C function using direct identifier call edges.",
         args: {
           name: tool.schema.string().describe("Function name"),
           file: tool.schema.string().optional().describe("Disambiguate static functions by file"),
           max_depth: tool.schema.number().optional().describe("Max recursion depth (default: 5)"),
         },
         execute: async (args) => {
-          const chain = callchain(idx, args.name, normalizeIndexedFile(root, args.file), args.max_depth ?? 5)
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
+          const chain = callchain(idx, args.name, validated.file, args.max_depth ?? 5)
           if (chain.transitiveCallees.length === 0 && chain.transitiveCallers.length === 0) {
             return `Function '${args.name}' not found in index.`
           }
@@ -1127,7 +1248,9 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
           file: tool.schema.string().describe("Relative file path"),
         },
         execute: async (args) => {
-          const file = normalizeIndexedFile(root, args.file)
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
+          const file = validated.file
           const incs = file ? includes(idx, file) : []
           if (incs.length === 0) {
             return file && file in idx.files
@@ -1153,6 +1276,8 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
           file: tool.schema.string().describe("Relative file path"),
         },
         execute: async (args) => {
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
           let content = readFileContent(idx, root, args.file)
           if (!content) {
             return `File '${args.file}' not found in project.`
@@ -1162,7 +1287,7 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
       }),
 
       c_references: tool({
-        description: "Find all references to a C symbol (functions, variables, types, macros) across the project. Uses word-boundary matching for exact symbol matches.",
+        description: "Find all indexed references to a C symbol (functions, variables, types, macros) across the project, including preprocessor directive uses.",
         args: {
           name: tool.schema.string().describe("Symbol name to find references for"),
           file: tool.schema.string().optional().describe("Restrict search to a file"),
@@ -1170,11 +1295,9 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
         },
         execute: async (args) => {
           const maxResults = args.max_results ?? 100
-          const file = normalizeIndexedFile(root, args.file)
-          if (args.file && !file) {
-            return `File '${args.file}' is outside the project root.`
-          }
-          const refs = findReferences(idx, args.name, file)
+          const validated = validateIndexedFile(root, args.file)
+          if (validated.error) return validated.error
+          const refs = findReferences(idx, args.name, validated.file)
           if (refs.length === 0) return `No references found for '${args.name}'.`
           const truncated = refs.length > maxResults
           const shown = refs.slice(0, maxResults)
