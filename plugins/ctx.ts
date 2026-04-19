@@ -29,10 +29,68 @@ interface Signature {
   indent: number
 }
 
+const KNOWN_SOURCE_EXTS = new Set(["c", "h", "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "cpp", "hpp", "cc", "cxx", "kt", "swift", "zig"])
+
+const SIGNATURE_LEGEND = "Legend: ⊛=exported  mc=macro  cl=class/struct  en=enum  ty=typedef  if=interface  im=impl"
+
+function filterSignatures(sigs: Signature[], ext: string): Signature[] {
+  return sigs.filter(s => {
+    if (s.kind === "const" || s.kind === "var" || s.kind === "let") return false
+    if ((ext === "c" || ext === "h") && s.kind === "fn" && s.indent > 0) return false
+    return true
+  })
+}
+
+interface JoinedLine {
+  text: string
+  indent: number
+}
+
+function joinCContinuations(lines: string[]): JoinedLine[] {
+  const result: JoinedLine[] = []
+  let buffer = ""
+  let bufferIndent = 0
+  let parenDepth = 0
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+
+    if (parenDepth > 0) {
+      buffer += " " + trimmed
+    } else {
+      if (buffer) result.push({ text: buffer, indent: bufferIndent })
+      buffer = trimmed
+      bufferIndent = line.length - line.trimStart().length
+    }
+
+    for (const ch of trimmed) {
+      if (ch === "(") parenDepth++
+      else if (ch === ")") parenDepth--
+    }
+  }
+
+  if (buffer) result.push({ text: buffer, indent: bufferIndent })
+  return result
+}
+
 function extractSignatures(content: string, ext: string): Signature[] {
-  const lines = content.split("\n")
   const sigs: Signature[] = []
 
+  if (ext === "c" || ext === "h" || ext === "cpp" || ext === "hpp" || ext === "cc" || ext === "cxx") {
+    const joined = joinCContinuations(content.split("\n"))
+    for (const { text, indent } of joined) {
+      const sig = matchCFn(text, indent)
+        ?? matchCStruct(text, indent)
+        ?? matchCEnum(text, indent)
+        ?? matchCTypedef(text, indent)
+        ?? matchCMacro(text, indent)
+      if (sig) sigs.push(sig)
+    }
+    return sigs
+  }
+
+  const lines = content.split("\n")
   for (const line of lines) {
     const trimmed = line.trim()
     if (!trimmed) continue
@@ -55,12 +113,6 @@ function extractSignatures(content: string, ext: string): Signature[] {
       sig = matchPyFn(trimmed, indent) ?? matchPyClass(trimmed, indent)
     } else if (ext === "go") {
       sig = matchGoFn(trimmed, indent)
-    } else if (ext === "c" || ext === "h") {
-      sig = matchCFn(trimmed, indent)
-        ?? matchCStruct(trimmed, indent)
-        ?? matchCEnum(trimmed, indent)
-        ?? matchCTypedef(trimmed, indent)
-        ?? matchCMacro(trimmed, indent)
     }
 
     if (!sig) sig = matchGeneric(trimmed, indent)
@@ -207,12 +259,8 @@ function formatSignature(sig: Signature): string {
       return `${indent}im ${exportSym}${sig.name}`
     case "macro":
       return `${indent}mc ${exportSym}${sig.name}(${sig.params})`
-    case "const":
-    case "var":
-    case "let":
-      return `${indent}val ${exportSym}${sig.name}`
     default:
-      return `${indent}${sig.kind} ${sig.name}`
+      return `${indent}${sig.kind} ${exportSym}${sig.name}`
   }
 }
 
@@ -231,6 +279,7 @@ class SessionCache {
   private entries = new Map<string, CacheEntry>()
   private nextLabel = 1
   private readonly MAX_TOKENS = 500_000
+  private _totalTokensConsumed = 0
 
   get(absPath: string): CacheEntry | undefined {
     return this.entries.get(absPath)
@@ -273,6 +322,28 @@ class SessionCache {
     return { unchanged: false, entry }
   }
 
+  addConsumed(tokens: number) {
+    this._totalTokensConsumed += tokens
+  }
+
+  get totalConsumed(): number {
+    return this._totalTokensConsumed
+  }
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  get cachedTokens(): number {
+    let total = 0
+    for (const e of this.entries.values()) total += e.tokens
+    return total
+  }
+
+  stats(): string {
+    return `Cache: ${this.entries.size} files, ~${this.cachedTokens} tok stored, ${this._totalTokensConsumed} tok consumed this session`
+  }
+
   private md5(content: string): string {
     return crypto.createHash("md5").update(content).digest("hex").slice(0, 16)
   }
@@ -301,9 +372,12 @@ function extractLineRange(content: string, rangeStr: string): string {
     const p = part.trim()
     if (!p) continue
     if (p.includes("-")) {
-      const [startS, endS] = p.split("-")
-      const start = Math.max(1, parseInt(startS ?? "1") || 1)
-      const end = Math.min(total, parseInt(endS ?? String(total)) || total)
+      const dashParts = p.split("-")
+      const start = Math.max(1, parseInt(dashParts[0]!) || 1)
+      const endStr = dashParts[1]
+      const end = (endStr === undefined || endStr === "")
+        ? total
+        : Math.min(total, parseInt(endStr) || total)
       for (let i = start; i <= end; i++) {
         selected.push(`${String(i).padStart(4)}| ${allLines[i - 1]}`)
       }
@@ -541,9 +615,17 @@ function collectFilesFast(root: string): { files: FileInfo[]; truncated: boolean
 
 // ── Mode Processing ─────────────────────────────────────────────────────────────
 
+const VALID_MODES = ["full", "signatures", "map", "reference", "auto"] as const
+type ValidMode = typeof VALID_MODES[number]
+
+function validateMode(mode: string): ValidMode {
+  if ((VALID_MODES as readonly string[]).includes(mode)) return mode as ValidMode
+  throw new Error(`Invalid mode '${mode}'. Valid modes: ${VALID_MODES.join(", ")}`)
+}
+
 function processMode(
   content: string,
-  mode: string,
+  mode: ValidMode,
   short: string,
   ext: string,
   filePath: string,
@@ -557,24 +639,25 @@ function processMode(
     }
 
     case "signatures": {
-      const sigs = extractSignatures(content, ext)
+      const raw = extractSignatures(content, ext)
+      const sigs = filterSignatures(raw, ext)
       if (sigs.length === 0) {
         return `${short} ${lineCount}L  (no signatures extracted)`
       }
       const lines = sigs.map(s => formatSignature(s))
-      const output = `${short} ${lineCount}L  ${sigs.length} symbols\n${lines.join("\n")}`
+      const output = `${short} ${lineCount}L  ${sigs.length} symbols\n${SIGNATURE_LEGEND}\n${lines.join("\n")}`
       const sent = countTokens(output)
       return `${output}\n${formatSavings(originalTokens, sent)}\n  ctx_read("${filePath}", mode="full") for source`
     }
 
     case "map": {
-      const sigs = extractSignatures(content, ext)
-      const topLevel = sigs.filter(s => s.indent === 0)
+      const raw = extractSignatures(content, ext)
+      const topLevel = filterSignatures(raw, ext).filter(s => s.indent === 0)
       if (topLevel.length === 0) {
         return `${short} ${lineCount}L  (no top-level symbols)`
       }
       const lines = topLevel.map(s => formatSignature(s))
-      const output = `${short} ${lineCount}L  ${topLevel.length} top-level symbols\n${lines.join("\n")}`
+      const output = `${short} ${lineCount}L  ${topLevel.length} top-level symbols\n${SIGNATURE_LEGEND}\n${lines.join("\n")}`
       const sent = countTokens(output)
       return `${output}\n${formatSavings(originalTokens, sent)}`
     }
@@ -589,18 +672,16 @@ function processMode(
       if (lineCount <= 40) {
         return `${short} ${lineCount}L ${originalTokens} tok\n${content}`
       }
-      const sigs = extractSignatures(content, ext)
+      const raw = extractSignatures(content, ext)
+      const sigs = filterSignatures(raw, ext)
       if (sigs.length > 0) {
         const lines = sigs.map(s => formatSignature(s))
-        const output = `${short} ${lineCount}L  ${sigs.length} symbols (auto)\n${lines.join("\n")}`
+        const output = `${short} ${lineCount}L  ${sigs.length} symbols (auto)\n${SIGNATURE_LEGEND}\n${lines.join("\n")}`
         const sent = countTokens(output)
         return `${output}\n${formatSavings(originalTokens, sent)}\n  ctx_read("${filePath}", mode="full") for source`
       }
       return `${short} ${lineCount}L ${originalTokens} tok\n${content}`
     }
-
-    default:
-      return `${short} ${lineCount}L ${originalTokens} tok\n${content}`
   }
 }
 
@@ -630,6 +711,12 @@ export default async function (): Promise<Plugin> {
   }
 
   function doRead(filePath: string, mode: string, root: string): string {
+    try {
+      validateMode(mode)
+    } catch (e) {
+      return `ERROR: ${(e as Error).message}`
+    }
+    const validMode = mode as ValidMode
     const resolved = resolvePath(root, filePath)
     if (!resolved) return `ERROR: File '${filePath}' is outside the project root.`
 
@@ -638,13 +725,17 @@ export default async function (): Promise<Plugin> {
 
     const { unchanged, entry } = cache.checkFreshness(resolved.abs, content)
 
-    if (unchanged && mode === "full") {
-      return `${entry.label}=${filePath} cached ${entry.lineCount}L ${entry.tokens} tok  [already in context]`
+    if (unchanged && validMode === "full") {
+      const marker = `cached:${entry.label} ${filePath} unchanged ${entry.lineCount}L ${entry.tokens}tok`
+      cache.addConsumed(countTokens(marker))
+      return marker
     }
 
     const short = path.basename(resolved.rel)
     const ext = path.extname(resolved.abs).slice(1)
-    return processMode(content, mode, short, ext, filePath)
+    const output = processMode(content, validMode, short, ext, filePath)
+    cache.addConsumed(countTokens(output))
+    return output
   }
 
   function doReadLines(filePath: string, range: string, root: string): string {
@@ -659,50 +750,76 @@ export default async function (): Promise<Plugin> {
     const short = path.basename(resolved.rel)
     const lineCount = content.split("\n").length
     const extracted = extractLineRange(content, range)
-    return `${short} ${lineCount}L  lines:${range}\n${extracted}`
+    const output = `${short} ${lineCount}L  lines:${range}\n${extracted}`
+    cache.addConsumed(countTokens(output))
+    return output
   }
 
-  function doMultiRead(paths: string[], mode: string, root: string): string {
+  interface FileRequest {
+    file: string
+    mode?: string
+  }
+
+  function isFileRequestArray(val: unknown): val is FileRequest[] {
+    if (!Array.isArray(val)) return false
+    if (val.length === 0) return false
+    return typeof val[0] === "object" && val[0] !== null && "file" in (val[0] as Record<string, unknown>)
+  }
+
+  function doMultiRead(requests: unknown[], defaultMode: string, root: string): string {
+    const items: FileRequest[] = isFileRequestArray(requests)
+      ? (requests as FileRequest[])
+      : (requests as string[]).map(f => ({ file: f }))
+
     const results: string[] = []
     let totalOriginal = 0
     let totalSent = 0
+    const perFile: string[] = []
 
-    for (const p of paths) {
-      const resolved = resolvePath(root, p)
+    for (const item of items) {
+      const mode = validateMode(item.mode ?? defaultMode)
+      const resolved = resolvePath(root, item.file)
       if (!resolved) {
-        results.push(`---\nERROR: '${p}' outside project root`)
+        results.push(`---\nERROR: '${item.file}' outside project root`)
         continue
       }
 
       const content = readFile(resolved.abs)
       if (content === null) {
-        results.push(`---\nERROR: Cannot read '${p}'`)
+        results.push(`---\nERROR: Cannot read '${item.file}'`)
         continue
       }
 
       const { unchanged, entry } = cache.checkFreshness(resolved.abs, content)
       totalOriginal += entry.tokens
 
-    if (unchanged && mode === "full") {
-        const marker = `${entry.label}=${p} cached ${entry.lineCount}L  [already in context]`
+      if (unchanged && mode === "full") {
+        const marker = `cached:${entry.label} ${item.file} unchanged ${entry.lineCount}L`
         results.push(marker)
-        totalSent += countTokens(marker)
+        const markerTok = countTokens(marker)
+        totalSent += markerTok
+        perFile.push(`  ${item.file}: ${entry.tokens} → ${markerTok} tok (cache hit)`)
         continue
       }
 
       const short = path.basename(resolved.rel)
       const ext = path.extname(resolved.abs).slice(1)
-      const output = processMode(content, mode, short, ext, p)
+      const output = processMode(content, mode, short, ext, item.file)
       results.push(output)
-      totalSent += countTokens(output)
+      const outputTok = countTokens(output)
+      totalSent += outputTok
+      perFile.push(`  ${item.file}: ${entry.tokens} → ${outputTok} tok (${mode})`)
     }
 
     const saved = totalOriginal - totalSent
-    const summary = `\n---\n${paths.length} files  ${totalOriginal} → ${totalSent} tok  saved ${saved}`
-    return results.join("\n---\n") + summary
+    const pct = totalOriginal > 0 ? Math.round((saved / totalOriginal) * 100) : 0
+    const summary = `\n---\n${items.length} files  ${totalOriginal} → ${totalSent} tok  saved ${pct}%\n${perFile.join("\n")}`
+    const fullOutput = results.join("\n---\n") + summary
+    cache.addConsumed(countTokens(fullOutput))
+    return fullOutput
   }
 
-  function doDelta(filePath: string, root: string): string {
+  function doDelta(filePath: string, root: string, expandContext = 0): string {
     const resolved = resolvePath(root, filePath)
     if (!resolved) return `ERROR: File '${filePath}' is outside the project root.`
 
@@ -715,7 +832,9 @@ export default async function (): Promise<Plugin> {
     if (!cached) {
       cache.upsert(resolved.abs, content)
       const tokens = countTokens(content)
-      return `${short} [delta] first read — cached ${content.split("\n").length}L ${tokens} tok\nUse ctx_delta again after edits to see changes.`
+      const msg = `${short} [delta] first read — cached ${content.split("\n").length}L ${tokens} tok\nUse ctx_delta again after edits to see changes.`
+      cache.addConsumed(countTokens(msg))
+      return msg
     }
 
     const oldContent = cached.content
@@ -724,7 +843,9 @@ export default async function (): Promise<Plugin> {
 
     if (unchanged) {
       cached.readCount++
-      return `${cached.label}=${filePath} [delta] unchanged since last read`
+      const msg = `cached:${cached.label} ${filePath} [delta] unchanged since last read`
+      cache.addConsumed(countTokens(msg))
+      return msg
     }
 
     cache.upsert(resolved.abs, content)
@@ -733,10 +854,13 @@ export default async function (): Promise<Plugin> {
     const oldLines = oldContent.split("\n")
     const newLines = content.split("\n")
     const ops = computeEditScript(oldLines, newLines)
-    const { hunks, added, removed } = formatDiffHunks(ops)
+    const ctxSize = expandContext > 0 ? expandContext : 3
+    const { hunks, added, removed } = formatDiffHunks(ops, ctxSize)
 
     if (hunks.length === 0) {
-      return `${entry.label}=${filePath} [delta] no changes`
+      const msg = `${entry.label}=${filePath} [delta] no changes`
+      cache.addConsumed(countTokens(msg))
+      return msg
     }
 
     const fullTokens = countTokens(content)
@@ -744,7 +868,9 @@ export default async function (): Promise<Plugin> {
     const diffPct = Math.max(0, Math.round(((fullTokens - diffTokens) / fullTokens) * 100))
 
     const header = `${entry.label}=${filePath} [delta] +${added}/-${removed} lines  ${diffTokens}/${fullTokens} tok${diffPct > 0 ? `, ${diffPct}% saved` : ""}`
-    return `${header}\n${hunks.join("\n---\n")}`
+    const output = `${header}\n${hunks.join("\n---\n")}`
+    cache.addConsumed(countTokens(output))
+    return output
   }
 
   function doOutline(filePath: string, kind: string | undefined, root: string): string {
@@ -758,27 +884,106 @@ export default async function (): Promise<Plugin> {
 
     const short = path.basename(resolved.rel)
     const ext = path.extname(resolved.abs).slice(1)
-    const sigs = extractSignatures(content, ext)
+    const lineCount = content.split("\n").length
+    const originalTokens = countTokens(content)
 
-    const filtered = kind && kind !== "all" ? sigs.filter(s => s.kind === kind.toLowerCase()) : sigs
+    const raw = extractSignatures(content, ext)
+    const sigs = filterSignatures(raw, ext)
 
-    if (filtered.length === 0) {
-      return `${short} ${content.split("\n").length}L  (no symbols found)`
+    if (sigs.length === 0) {
+      if (!KNOWN_SOURCE_EXTS.has(ext)) {
+        const msg = `${short} ${lineCount}L  non-source file (.${ext}). Use ctx_read mode="full" to view content.`
+        cache.addConsumed(countTokens(msg))
+        return msg
+      }
+      const msg = `${short} ${lineCount}L  (no symbols found)`
+      cache.addConsumed(countTokens(msg))
+      return msg
     }
 
-    const lines = filtered.map(s => formatSignature(s))
-    const output = `${short} ${content.split("\n").length}L  ${filtered.length} symbols${kind ? ` [filter: ${kind}]` : ""}\n${lines.join("\n")}`
+    const kindOrder = ["fn", "struct", "class", "enum", "typedef", "type", "interface", "trait", "macro", "impl"]
+    const kindLabels: Record<string, string> = {
+      fn: "Functions", struct: "Structs", class: "Classes", enum: "Enums",
+      typedef: "Typedefs", type: "Types", interface: "Interfaces", trait: "Traits",
+      macro: "Macros", impl: "Impls",
+    }
+
+    const groups = new Map<string, Signature[]>()
+    for (const s of sigs) {
+      if (kind && kind !== "all" && s.kind !== kind.toLowerCase()) continue
+      const bucket = groups.get(s.kind) ?? []
+      bucket.push(s)
+      groups.set(s.kind, bucket)
+    }
+
+    if (groups.size === 0) {
+      const msg = `${short} ${lineCount}L  (no '${kind}' symbols found)`
+      cache.addConsumed(countTokens(msg))
+      return msg
+    }
+
+    let exported = 0
+    let local = 0
+    for (const s of sigs) {
+      if (kind && kind !== "all" && s.kind !== kind.toLowerCase()) continue
+      if (s.isExported) exported++; else local++
+    }
+
+    const lines: string[] = []
+    lines.push(`${short} (${lineCount}L, ~${originalTokens}tok)`)
+    lines.push(SIGNATURE_LEGEND)
+
+    for (const k of kindOrder) {
+      const group = groups.get(k)
+      if (!group) continue
+      const names = group.map(s => `${s.isExported ? "⊛" : " "}${s.name}`).join(", ")
+      lines.push(`  ${kindLabels[k] ?? k} (${group.length}): ${names}`)
+    }
+
+    lines.push(`  Exported: ${exported}  Static: ${local}`)
+
+    const output = lines.join("\n")
     const sent = countTokens(output)
-    return `${output}\n${formatSavings(countTokens(content), sent)}`
+    cache.addConsumed(sent)
+    return `${output}\n${formatSavings(originalTokens, sent)}`
   }
 
-  function doOverview(root: string): string {
+  function doOverview(root: string, depth?: number, filterPath?: string): string {
     const { files, truncated } = collectFilesFast(root)
 
     if (files.length === 0) return "PROJECT OVERVIEW  (no source files found)"
 
+    let filteredFiles = files
+    if (filterPath) {
+      const prefix = filterPath.replace(/\/+$/, "").replace(/\\/g, "/")
+      filteredFiles = files.filter(f => {
+        const normalized = f.rel.replace(/\\/g, "/")
+        return normalized === prefix || normalized.startsWith(prefix + "/")
+      })
+    }
+
+    if (depth && depth >= 1) {
+      const normFilter = filterPath ? filterPath.replace(/\/+$/, "").replace(/\\/g, "/") : ""
+      const depthPrefix = normFilter && normFilter !== "." ? normFilter.split("/").length : 0
+      filteredFiles = filteredFiles.filter(f => {
+        const dir = path.dirname(f.rel)
+        const dirDepth = dir === "." ? 0 : dir.split(path.sep).length
+        return (dirDepth - depthPrefix) < depth
+      })
+    }
+
+    if (filteredFiles.length === 0) return "PROJECT OVERVIEW  (no files match filter)"
+
+    const extCounts = new Map<string, number>()
+    for (const f of filteredFiles) {
+      const ext = path.extname(f.rel) || "other"
+      extCounts.set(ext, (extCounts.get(ext) ?? 0) + 1)
+    }
+    const sortedExts = [...extCounts.entries()].sort((a, b) => b[1] - a[1])
+    const extSummary = sortedExts.map(([ext, count]) => `${count} ${ext}`).join(", ")
+
     const byDir = new Map<string, FileInfo[]>()
-    for (const f of files) {
+    for (const f of filteredFiles) {
       const dir = path.dirname(f.rel)
       const bucket = byDir.get(dir) ?? []
       bucket.push(f)
@@ -787,7 +992,8 @@ export default async function (): Promise<Plugin> {
 
     const lines: string[] = []
     const projectName = root.split("/").pop() ?? root
-    lines.push(`PROJECT OVERVIEW  ${files.length} files${truncated ? " (truncated)" : ""} — ${projectName}`)
+    lines.push(`PROJECT OVERVIEW  ${filteredFiles.length} files${truncated ? " (truncated)" : ""} — ${projectName}`)
+    lines.push(`Extensions: ${extSummary}`)
     lines.push("")
 
     const sortedDirs = [...byDir.keys()].sort()
@@ -805,19 +1011,21 @@ export default async function (): Promise<Plugin> {
       }
     }
 
-    const totalSize = files.reduce((s, f) => s + f.sizeKB, 0)
-    const totalTokens = files.reduce((s, f) => s + f.estTokens, 0)
+    const totalSize = filteredFiles.reduce((s, f) => s + f.sizeKB, 0)
+    const totalTokens = filteredFiles.reduce((s, f) => s + f.estTokens, 0)
     lines.push("")
-    lines.push(`Total: ${files.length} files, ${Math.round(totalSize)}KB, ~${totalTokens} tok`)
+    lines.push(`Total: ${filteredFiles.length} files, ${Math.round(totalSize)}KB, ~${totalTokens} tok`)
 
-    return lines.join("\n")
+    const output = lines.join("\n")
+    cache.addConsumed(countTokens(output))
+    return output
   }
 
   return {
     tool: {
       ctx_read: tool({
         description:
-          'Read a file with token-aware caching. Modes: full, signatures (symbol list), map (top-level overview), reference (metadata only), auto (full if small, signatures if large). Re-reads of unchanged files in "full" mode return a ~13-token cache marker. All paths relative to project root.',
+          'Read a file with token-aware caching. Modes: full, signatures (symbol list), map (top-level overview), reference (metadata only), auto (full if small, signatures if large). Re-reads of unchanged files in "full" mode return a ~13-token cache marker. Supports open-ended line ranges like "20-". All paths relative to project root.',
         args: {
           file: tool.schema.string().describe("Relative path to the file"),
           mode: tool
@@ -829,7 +1037,7 @@ export default async function (): Promise<Plugin> {
             .schema
             .string()
             .optional()
-            .describe("Line range to extract, e.g. '1-20' or '5,10-15'. Overrides mode."),
+            .describe("Line range to extract, e.g. '1-20', '5,10-15', or '20-' for line 20 to EOF. Overrides mode."),
         },
         execute: async (args, { directory }) => {
           const root = directory ?? "."
@@ -840,17 +1048,17 @@ export default async function (): Promise<Plugin> {
 
       ctx_multi_read: tool({
         description:
-          "Read multiple files in a single call. Same modes as ctx_read. Each file individually benefits from caching. Paths are relative to project root.",
+          "Read multiple files in a single call. Accepts either an array of paths (all same mode) or array of {file, mode?} objects for per-file modes. Each file individually benefits from caching. Paths are relative to project root.",
         args: {
           files: tool
             .schema
-            .array(tool.schema.string())
-            .describe("Array of relative file paths to read"),
+            .array(tool.schema.any())
+            .describe("Array of paths (strings) or {file, mode?} objects for per-file modes"),
           mode: tool
             .schema
             .enum(["full", "signatures", "map", "reference", "auto"])
             .optional()
-            .describe("Read mode for all files (default: full)"),
+            .describe("Default read mode when files is a string array or per-file mode is omitted (default: full)"),
         },
         execute: async (args, { directory }) => {
           const root = directory ?? "."
@@ -860,26 +1068,31 @@ export default async function (): Promise<Plugin> {
 
       ctx_delta: tool({
         description:
-          "Read only what changed since the last read. First call caches the file. Subsequent calls return a diff (only changed hunks with context). Saves 80-99% tokens vs re-reading the full file after edits. Paths relative to project root.",
+          "Read only what changed since the last read. First call caches the file and returns instructions. Subsequent calls return a diff (only changed hunks with context). Saves 80-99% tokens vs re-reading the full file after edits. Paths relative to project root.",
         args: {
           file: tool.schema.string().describe("Relative path to the file"),
+          context: tool
+            .schema
+            .number()
+            .optional()
+            .describe("Lines of context around each change (default: 3, use 10 for expanded view)"),
         },
         execute: async (args, { directory }) => {
           const root = directory ?? "."
-          return doDelta(args.file, root)
+          return doDelta(args.file, root, args.context ?? 0)
         },
       }),
 
       ctx_outline: tool({
         description:
-          "List all top-level symbols in a file, grouped by kind. Much fewer tokens than reading the full file. Filter by kind (fn, struct, class, enum, type, const, macro, typedef).",
+          "Hierarchical symbol outline: groups symbols by kind (functions, structs, enums, etc.) with counts, exported/static tallies, and annotation legend. Different from ctx_read signatures which shows a flat list. Filter by kind.",
         args: {
           file: tool.schema.string().describe("Relative path to the file"),
           kind: tool
             .schema
             .string()
             .optional()
-            .describe("Filter by symbol kind (fn, struct, class, enum, type, const, macro, typedef)"),
+            .describe("Filter by symbol kind (fn, struct, class, enum, type, macro, typedef)"),
         },
         execute: async (args, { directory }) => {
           const root = directory ?? "."
@@ -889,11 +1102,22 @@ export default async function (): Promise<Plugin> {
 
       ctx_overview: tool({
         description:
-          "Get a compact project overview: file tree grouped by directory with size estimates. Uses stat only (no file reading). Use instead of ctx_read to map the project cheaply.",
-        args: {},
-        execute: async (_, { directory }) => {
+          "Get a compact project overview: file tree grouped by directory with size estimates and extension summary. Uses stat only (no file reading). Supports depth limit and path filtering for large projects.",
+        args: {
+          depth: tool
+            .schema
+            .number()
+            .optional()
+            .describe("Max directory depth to show (1 = root files only, 2 = one level of subdirs)"),
+          path: tool
+            .schema
+            .string()
+            .optional()
+            .describe("Filter to a subdirectory (e.g. 'src/core')"),
+        },
+        execute: async (args, { directory }) => {
           const root = directory ?? "."
-          return doOverview(root)
+          return doOverview(root, args.depth, args.path)
         },
       }),
     },

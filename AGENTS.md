@@ -132,26 +132,27 @@ All ctx tools share an in-memory cache. First read loads the file. Re-reads of u
 
 | # | Tool | Purpose | Key Params |
 |---|------|---------|------------|
-| 1 | `ctx_read` | Read a file with token-aware modes. Cache hits on unchanged files cost ~13 tokens. | `file`, `mode?` (full/signatures/map/reference/auto), `lines?` (e.g. "1-20") |
-| 2 | `ctx_multi_read` | Batch-read multiple files in one call. Each file individually cached. | `files` (string[]), `mode?` |
-| 3 | `ctx_delta` | Return only what changed since the last read (Myers diff). First call caches, subsequent calls return diff hunks. | `file` |
-| 4 | `ctx_outline` | Symbol list with kind filtering. Fewer tokens than full read. | `file`, `kind?` (fn/struct/enum/typedef/macro/class) |
-| 5 | `ctx_overview` | Project map using stat only (no file reading). Fast on large projects. Shows files grouped by directory with size estimates. | _none_ |
+| 1 | `ctx_read` | Read a file with token-aware modes. Cache hits on unchanged files cost ~13 tokens. Supports open-ended ranges like `"20-"`. Invalid modes return error. | `file`, `mode?` (full/signatures/map/reference/auto), `lines?` (e.g. "1-20", "20-") |
+| 2 | `ctx_multi_read` | Batch-read multiple files in one call. Per-file modes via `{file, mode?}` objects. Per-file token breakdown in output. | `files` (string[] or {file,mode?}[]), `mode?` |
+| 3 | `ctx_delta` | Return only what changed since last read (Myers diff). First call caches. Configurable context lines. Self-describing markers. | `file`, `context?` (default 3, use 10 for expanded) |
+| 4 | `ctx_outline` | Hierarchical symbol outline grouped by kind with counts and exported/static tallies. Annotation legend included. Suggests ctx_read for non-source files. | `file`, `kind?` (fn/struct/class/enum/typedef/macro) |
+| 5 | `ctx_overview` | Project map with extension summary. Stat-only (no reading). Depth and path filtering for large projects. | `depth?`, `path?` |
 
 ### Read Modes
 
-- **`full`** — complete file content. Re-reads of unchanged files get cache markers.
-- **`signatures`** — extracted symbol signatures (functions, structs, enums, etc.). Best for understanding a file's API.
-- **`map`** — top-level symbols only. Quickest file scan.
+- **`full`** — complete file content. Re-reads of unchanged files get self-describing cache markers (`cached:F1 file unchanged...`).
+- **`signatures`** — extracted symbol signatures with annotation legend. Filters out local variables and indented C function noise.
+- **`map`** — top-level symbols only with legend. Quickest file scan.
 - **`reference`** — metadata only (line count, token count, extension).
 - **`auto`** — returns `full` for small files (≤40 lines), `signatures` for large files.
-- **`lines`** — use the `lines` parameter (e.g. `"5,10-20"`) instead of mode. Returns numbered line ranges.
+- **`lines`** — use the `lines` parameter (e.g. `"5,10-20"`, `"20-"` for EOF) instead of mode. Returns numbered line ranges.
 
 ### When to Use Which
 
-- **`ctx_overview` vs `c_overview`**: `ctx_overview` is language-agnostic, stat-based, shows all source files. `c_overview` is C-specific, shows symbol stats and entry points. Use `c_overview` for C projects.
+- **`ctx_overview` vs `c_overview`**: `ctx_overview` is language-agnostic, stat-based, shows extension summary. `c_overview` is C-specific, shows symbol stats and entry points. Use `c_overview` for C projects.
 - **`ctx_read` vs `c_file`**: `c_file` is C-specific with offset/limit and 500-line caps. `ctx_read` has caching, multiple modes, and works on any file. Prefer `ctx_read` for non-C files and for re-reads.
-- **`ctx_delta`**: Use after editing a file. Read once, edit, then delta-read to see only changes. Saves 80-99% tokens vs re-reading.
+- **`ctx_outline` vs `ctx_read signatures`**: `ctx_outline` groups symbols by kind with counts and exported/static tallies. `ctx_read signatures` shows a flat list. Use `ctx_outline` for a quick structural overview, `signatures` when you need the ordered list.
+- **`ctx_delta`**: Use after editing a file. Read once, edit, then delta-read to see only changes. Saves 80-99% tokens vs re-reading. Use `context=10` for expanded surrounding lines.
 
 ### Workflow
 

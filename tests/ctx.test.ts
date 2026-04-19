@@ -135,7 +135,7 @@ describe("ctx plugin", () => {
       const out = await runTool(hooks, root, "ctx_read", { file: "main.rs", mode: "reference" })
 
       expect(out).toContain("main.rs")
-      expect(out).toContain("lines")
+      expect(out).toMatch(/\d+L/)
       expect(out).toContain("tok")
       expect(out).not.toContain("fn main()")
     })
@@ -152,7 +152,7 @@ describe("ctx plugin", () => {
       })
 
       const hooks = await createPlugin(root)
-      const out = await runTool(hooks, root, "ctx_read", { file: "main.rs", mode: "lines:2-3" })
+      const out = await runTool(hooks, root, "ctx_read", { file: "main.rs", lines: "2-3" })
 
       expect(out).toContain("2-3")
       expect(out).toContain("second")
@@ -168,7 +168,7 @@ describe("ctx plugin", () => {
       })
 
       const hooks = await createPlugin(root)
-      const out = await runTool(hooks, root, "ctx_read", { file: "main.rs", mode: "lines:2" })
+      const out = await runTool(hooks, root, "ctx_read", { file: "main.rs", lines: "2" })
 
       expect(out).toContain("b()")
       expect(out).not.toContain("a()")
@@ -186,11 +186,9 @@ describe("ctx plugin", () => {
       const first = await runTool(hooks, root, "ctx_read", { file: "main.rs", mode: "full" })
       const second = await runTool(hooks, root, "ctx_read", { file: "main.rs", mode: "full" })
 
-      // Both should show content; cache hit should be evident
       expect(first).toContain("fn main()")
-      expect(second).toContain("fn main()")
-      // The session cache Map is shared across calls within the same plugin instance
-      // Both calls should succeed; the second should also show cached content
+      expect(second).toContain("cached:")
+      expect(second).toContain("unchanged")
     })
 
     test("outside root path returns error", async () => {
@@ -204,14 +202,14 @@ describe("ctx plugin", () => {
       expect(out).toContain("outside the project root")
     })
 
-    test("unknown mode falls back to full", async () => {
+    test("unknown mode returns error", async () => {
       const root = createRoot("ctx-unknown")
       writeProject(root, { "main.rs": "fn main() {}\n" })
 
       const hooks = await createPlugin(root)
       const out = await runTool(hooks, root, "ctx_read", { file: "main.rs", mode: "bogus" as any })
 
-      expect(out).toContain("fn main()")
+      expect(out).toContain("Invalid mode")
     })
 
     test("Rust impl blocks are extracted as signatures", async () => {
@@ -272,7 +270,7 @@ describe("ctx plugin", () => {
         expect(out).toMatch(/init/)
         expect(out).toMatch(/State/)
         expect(out).toMatch(/internal/)
-        expect(out).toMatch(/\d+ symbols/)
+        expect(out).toMatch(/Functions/)
       })
 
       test("filters by kind", async () => {
@@ -350,15 +348,13 @@ describe("ctx plugin", () => {
         const hooks = await createPlugin(root)
         const out = await runTool(hooks, root, "ctx_overview", {})
 
-        expect(out).toContain("max depth")
+        expect(out).toContain("truncated")
         expect(out).not.toContain("too_deep")
       })
 
       test("shows truncated note when max files reached", async () => {
         const root = createRoot("ctx-overview-files")
         const files: Record<string, string> = { "src/main.c": "int main() {}" }
-        // Create many files to approach the cap (MAX_FILES = 1000)
-        // We won't actually create 1000 but we verify the mechanism exists
         for (let i = 0; i < 5; i++) {
           files[`src/file${i}.c`] = `int f${i}() {}`
         }
@@ -368,8 +364,94 @@ describe("ctx plugin", () => {
         const out = await runTool(hooks, root, "ctx_overview", {})
 
         expect(out).toContain("PROJECT OVERVIEW")
-        // All our created files should appear
         expect(out).toMatch(/file0\.c|file1\.c|file2\.c/)
+      })
+
+      test("depth relative to path filter", async () => {
+        const root = createRoot("ctx-overview-depth-path")
+        writeProject(root, {
+          "src/main.c": "int main() {}",
+          "src/core/parse.c": "int parse() {}",
+          "src/core/emit/write.c": "int write() {}",
+        })
+
+        const hooks = await createPlugin(root)
+
+        const d1 = await runTool(hooks, root, "ctx_overview", { depth: 1, path: "src" })
+        expect(d1).toContain("main.c")
+        expect(d1).not.toContain("parse.c")
+
+        const d2 = await runTool(hooks, root, "ctx_overview", { depth: 2, path: "src" })
+        expect(d2).toContain("main.c")
+        expect(d2).toContain("parse.c")
+        expect(d2).not.toContain("write.c")
+      })
+    })
+
+    // ── multi-line C declarations ──────────────────────────────────────────
+
+    describe("multi-line C declarations", () => {
+      test("captures multi-line function declarations in signatures mode", async () => {
+        const root = createRoot("ctx-multiline-sig")
+        writeProject(root, {
+          "api.h": [
+            "void single_line(int x);",
+            "",
+            "void multi_line(int a,",
+            "                 int b);",
+            "",
+            "GrError_t complex_func(GrAlphaSource_t a,",
+            "                       GrAlphaSource_t b,",
+            "                       GrAlphaSource_t c);",
+            "",
+            "static inline int helper(void) {",
+            "    return 0;",
+            "}",
+          ].join("\n"),
+        })
+
+        const hooks = await createPlugin(root)
+        const out = await runTool(hooks, root, "ctx_read", { file: "api.h", mode: "signatures" })
+
+        expect(out).toMatch(/single_line/)
+        expect(out).toMatch(/multi_line/)
+        expect(out).toMatch(/complex_func/)
+        expect(out).toMatch(/helper/)
+      })
+
+      test("captures multi-line function declarations in outline mode", async () => {
+        const root = createRoot("ctx-multiline-outline")
+        writeProject(root, {
+          "render.h": [
+            "void kri_gr_buffer_clear(GrBuffer_t buffer,",
+            "                         GrColor_t color);",
+            "",
+            "void kri_ortho(float left, float right,",
+            "               float bottom, float top,",
+            "               float znear, float zfar);",
+          ].join("\n"),
+        })
+
+        const hooks = await createPlugin(root)
+        const out = await runTool(hooks, root, "ctx_outline", { file: "render.h" })
+
+        expect(out).toMatch(/kri_gr_buffer_clear/)
+        expect(out).toMatch(/kri_ortho/)
+      })
+
+      test("captures multi-line function pointer typedefs", async () => {
+        const root = createRoot("ctx-multiline-typedef")
+        writeProject(root, {
+          "types.h": [
+            "typedef void (*callback_t)(int x,",
+            "                            int y);",
+          ].join("\n"),
+        })
+
+        const hooks = await createPlugin(root)
+        const out = await runTool(hooks, root, "ctx_read", { file: "types.h", mode: "signatures" })
+
+        expect(out).toMatch(/callback_t/)
       })
     })
   })
