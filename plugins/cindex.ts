@@ -1,8 +1,17 @@
 import * as fs from "node:fs"
+import { createRequire } from "node:module"
 import * as path from "node:path"
 import { Parser, Language, Query } from "web-tree-sitter"
 import type { Plugin } from "@opencode-ai/plugin"
 import { tool } from "@opencode-ai/plugin"
+
+type Logger = {
+  info(message: string, extra?: Record<string, unknown>): Promise<void>
+  warn(message: string, extra?: Record<string, unknown>): Promise<void>
+  error(message: string, extra?: Record<string, unknown>): Promise<void>
+}
+
+const require = createRequire(import.meta.url)
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -75,26 +84,6 @@ function isIgnored(name: string): boolean {
   return IGNORE_DIRS.has(name)
 }
 
-function hasCFiles(root: string): boolean {
-  const SYSTEM_DIRS = new Set(["bin", "boot", "dev", "etc", "lib", "lib64", "proc", "root", "run", "sbin", "snap", "srv", "sys", "tmp", "usr", "var", "opt"])
-  if (SYSTEM_DIRS.has(path.basename(root))) return false
-  try {
-    const entries = fs.readdirSync(root, { withFileTypes: true })
-    for (const entry of entries) {
-      if (entry.isFile() && (entry.name.endsWith(".c") || entry.name.endsWith(".h"))) return true
-      if (isIgnored(entry.name)) continue
-      if (entry.isDirectory()) {
-        try {
-          for (const sub of fs.readdirSync(path.join(root, entry.name), { withFileTypes: true })) {
-            if (sub.isFile() && (sub.name.endsWith(".c") || sub.name.endsWith(".h"))) return true
-          }
-        } catch { /* skip unreadable */ }
-      }
-    }
-  } catch { return false }
-  return false
-}
-
 function collectFiles(root: string): string[] {
   const files: string[] = []
   function walk(dir: string, depth: number) {
@@ -117,7 +106,8 @@ function collectFiles(root: string): string[] {
 
 function cachePath(root: string): string {
   const stat = fs.statSync(root)
-  return path.join(CACHE_DIR, `${stat.ino.toString(16)}.json`)
+  const key = `${stat.dev.toString(16)}-${stat.ino.toString(16)}-${Buffer.from(root).toString("base64url")}`
+  return path.join(CACHE_DIR, `${key}.json`)
 }
 
 function loadCache(root: string): ProjectIndex | null {
@@ -138,6 +128,37 @@ function saveCache(root: string, index: ProjectIndex): void {
     fs.mkdirSync(path.dirname(cp), { recursive: true })
     fs.writeFileSync(cp, JSON.stringify(index), "utf-8")
   } catch { /* best effort */ }
+}
+
+function resolveProjectFile(root: string, input: string): { rel: string; abs: string } | null {
+  const absRoot = path.resolve(root)
+  const absPath = path.resolve(absRoot, input)
+  const relPath = path.relative(absRoot, absPath)
+  if (relPath.startsWith("..") || path.isAbsolute(relPath)) return null
+  return { rel: relPath, abs: absPath }
+}
+
+function normalizeIndexedFile(root: string, input?: string): string | undefined {
+  if (!input) return undefined
+  return resolveProjectFile(root, input)?.rel
+}
+
+function collectCurrentFiles(root: string): { rel: string; abs: string; mtime: number }[] {
+  return collectFiles(root).map((abs) => {
+    const rel = path.relative(root, abs)
+    const stat = fs.statSync(abs)
+    return { rel, abs, mtime: stat.mtimeMs }
+  })
+}
+
+function isCacheFresh(index: ProjectIndex, files: { rel: string; mtime: number }[]): boolean {
+  const indexedFiles = Object.keys(index.files)
+  if (indexedFiles.length !== files.length) return false
+  for (const file of files) {
+    const cached = index.files[file.rel]
+    if (!cached || cached.mtime !== file.mtime) return false
+  }
+  return true
 }
 
 // ── Tree-sitter Parser ─────────────────────────────────────────────────────
@@ -196,6 +217,25 @@ function findIdentifier(node: any): string | null {
   return null
 }
 
+function collectDeclaratorNames(node: any): string[] {
+  if (!node) return []
+  if (node.type === "identifier" || node.type === "field_identifier") return [node.text]
+
+  const declarator = node.childForFieldName("declarator")
+  if (declarator) return collectDeclaratorNames(declarator)
+
+  const names: string[] = []
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i)
+    if (!child) continue
+    if (child.type === "identifier" || child.type === "field_identifier") continue
+    if (child.type.includes("declarator")) {
+      names.push(...collectDeclaratorNames(child))
+    }
+  }
+  return names
+}
+
 function hasParamList(node: any): boolean {
   if (!node) return false
   if (node.type === "parameter_list") return true
@@ -221,6 +261,20 @@ function makeSym(name: string, kind: SymbolKind, file: string, node: any): Symbo
   }
 }
 
+function buildFieldType(typeText: string, declaratorText: string, fieldName: string): string {
+  const remainder = declaratorText.replace(fieldName, "").replace(/\s+/g, " ").trim()
+  if (!remainder) return typeText.trim()
+  return `${typeText.trim()} ${remainder}`.trim()
+}
+
+function isDeclaratorNode(node: any): boolean {
+  return !!node && (
+    node.type.includes("declarator") ||
+    node.type === "identifier" ||
+    node.type === "field_identifier"
+  )
+}
+
 function extractFieldsFromBody(body: any): StructField[] {
   const fields: StructField[] = []
   for (let i = 0; i < body.childCount; i++) {
@@ -228,10 +282,17 @@ function extractFieldsFromBody(body: any): StructField[] {
     if (!child || child.type !== "field_declaration") continue
     const typeNode = child.childForFieldName("type")
     if (!typeNode) continue
-    const decl = child.childForFieldName("declarator")
-    if (decl) {
-      const fieldName = findIdentifier(decl)
-      if (fieldName) fields.push({ name: fieldName, type: typeNode.text, offsetLine: child.startPosition.row + 1 })
+    for (let j = 0; j < child.childCount; j++) {
+      const decl = child.child(j)
+      if (!isDeclaratorNode(decl)) continue
+      const fieldNames = collectDeclaratorNames(decl)
+      for (const fieldName of fieldNames) {
+        fields.push({
+          name: fieldName,
+          type: buildFieldType(typeNode.text, decl.text, fieldName),
+          offsetLine: child.startPosition.row + 1,
+        })
+      }
     }
   }
   return fields
@@ -303,11 +364,17 @@ function parseFile(source: string, relFile: string): ParseResult {
   for (let i = 0; i < root.childCount; i++) {
     const child = root.child(i)
     if (!child || child.type !== "declaration") continue
-    const decl = child.childForFieldName("declarator")
-    if (!decl) continue
-    if (hasParamList(decl)) continue
-    const name = findIdentifier(decl)
-    if (name) syms.push(makeSym(name, "global", relFile, child))
+    const seenGlobals = new Set<string>()
+    for (let j = 0; j < child.childCount; j++) {
+      const decl = child.child(j)
+      if (!isDeclaratorNode(decl)) continue
+      if (hasParamList(decl)) continue
+      for (const name of collectDeclaratorNames(decl)) {
+        if (seenGlobals.has(name)) continue
+        seenGlobals.add(name)
+        syms.push(makeSym(name, "global", relFile, child))
+      }
+    }
   }
 
   for (const m of Q_STRUCT_NAMED!.matches(root)) {
@@ -395,15 +462,16 @@ function updateNameIndex(index: ProjectIndex, relFile: string): void {
 interface CIndexer {
   index: ProjectIndex
   root: string
-  updateFile(relPath: string): void
+  updateFile(relPath: string, event?: "add" | "change" | "unlink"): void
 }
 
-async function createIndexer(root: string): Promise<CIndexer> {
+async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
   const emptyIndex: ProjectIndex = { version: 1, projectRoot: root, files: {}, nameIndex: {} }
   const noopIndexer: CIndexer = { index: emptyIndex, root, updateFile: () => {} }
 
-  if (!hasCFiles(root)) {
-    console.log("[cindex] no C files found, skipping")
+  const files = collectCurrentFiles(root)
+  if (files.length === 0) {
+    await log.info("no C files found, skipping", { root })
     return noopIndexer
   }
 
@@ -432,31 +500,31 @@ async function createIndexer(root: string): Promise<CIndexer> {
     }
   }
 
-  function doUpdateFile(relPath: string): void {
+  function doUpdateFile(relPath: string, event: "add" | "change" | "unlink" = "change"): void {
     if (!relPath.endsWith(".c") && !relPath.endsWith(".h")) return
     delete index.files[relPath]
-    doParseFile(relPath)
+    if (event !== "unlink") doParseFile(relPath)
     updateNameIndex(index, relPath)
+    saveCache(root, index)
   }
 
-  function doReindex(): void {
+  function doReindex(currentFiles: { rel: string; abs: string; mtime: number }[]): void {
     index.files = {}
-    const files = collectFiles(root)
-    for (const f of files) {
-      doParseFile(path.relative(root, f))
+    for (const file of currentFiles) {
+      doParseFile(file.rel)
     }
     index.nameIndex = buildNameIndex(index)
     const symCount = Object.values(index.files).reduce((n, f) => n + f.symbols.length, 0)
-    console.log(`[cindex] indexed ${symCount} symbols in ${Object.keys(index.files).length} files`)
+    void log.info("indexed project", { symbols: symCount, files: Object.keys(index.files).length, root })
     if (Object.keys(index.files).length <= MAX_FILES) saveCache(root, index)
   }
 
-  if (cached) {
+  if (cached && isCacheFresh(cached, files)) {
     const symCount = Object.values(index.files).reduce((n, f) => n + f.symbols.length, 0)
     const fileCount = Object.keys(index.files).length
-    console.log(`[cindex] loaded cache: ${symCount} symbols in ${fileCount} files`)
+    await log.info("loaded fresh cache", { symbols: symCount, files: fileCount, root })
   } else {
-    doReindex()
+    doReindex(files)
   }
 
   return { index, root, updateFile: doUpdateFile }
@@ -554,29 +622,47 @@ function callees(index: ProjectIndex, name: string): CallEdge[] {
   return results.sort((a, b) => a.callee.localeCompare(b.callee))
 }
 
-function callchain(index: ProjectIndex, name: string, maxDepth = 5): { callers: CallEdge[]; callees: CallEdge[]; chain: string[] } {
+function callchain(index: ProjectIndex, name: string, maxDepth = 5): {
+  directCallers: CallEdge[]
+  directCallees: CallEdge[]
+  transitiveCallers: string[]
+  transitiveCallees: string[]
+} {
   // Verify function exists in index before building chain
   const exists = lookup(index, name).length > 0 ||
     Object.values(index.files).some(info => info.calls.some(c => c.caller === name || c.callee === name))
-  if (!exists) return { callers: [], callees: [], chain: [] }
+  if (!exists) {
+    return { directCallers: [], directCallees: [], transitiveCallers: [], transitiveCallees: [] }
+  }
 
-  const visited = new Set<string>()
-  const chain: string[] = []
+  const callerSeen = new Set<string>()
+  const calleeSeen = new Set<string>()
+  const transitiveCallers: string[] = []
+  const transitiveCallees: string[] = []
 
   function walkCallees(fn: string, depth: number) {
-    if (depth > maxDepth || visited.has(fn)) return
-    visited.add(fn)
-    chain.push(fn)
+    if (depth > maxDepth || calleeSeen.has(fn)) return
+    calleeSeen.add(fn)
+    transitiveCallees.push(fn)
     const edges = callees(index, fn)
     for (const e of edges) walkCallees(e.callee, depth + 1)
   }
 
+  function walkCallers(fn: string, depth: number) {
+    if (depth > maxDepth || callerSeen.has(fn)) return
+    callerSeen.add(fn)
+    transitiveCallers.push(fn)
+    const edges = callers(index, fn)
+    for (const e of edges) walkCallers(e.caller, depth + 1)
+  }
+
+  walkCallers(name, 0)
   walkCallees(name, 0)
 
-  const allCallers = callers(index, name)
-  const allCallees = callees(index, name)
+  const directCallers = callers(index, name)
+  const directCallees = callees(index, name)
 
-  return { callers: allCallers, callees: allCallees, chain }
+  return { directCallers, directCallees, transitiveCallers, transitiveCallees }
 }
 
 function includes(index: ProjectIndex, file: string): IncludeEntry[] {
@@ -612,12 +698,42 @@ function projectOverview(index: ProjectIndex): string {
 }
 
 function readFileContent(index: ProjectIndex, root: string, file: string): string | null {
-  if (!index.files[file]) return null
-  const fullPath = path.join(root, file)
+  const resolved = resolveProjectFile(root, file)
+  if (!resolved || !resolved.rel.endsWith(".c") && !resolved.rel.endsWith(".h")) return null
+  if (!index.files[resolved.rel] && !fs.existsSync(resolved.abs)) return null
   try {
-    return fs.readFileSync(fullPath, "utf-8")
+    return fs.readFileSync(resolved.abs, "utf-8")
   } catch {
     return null
+  }
+}
+
+function createLogger(client: unknown): Logger {
+  async function log(level: "info" | "warn" | "error", message: string, extra?: Record<string, unknown>) {
+    try {
+      await (client as any).app.log({
+        body: {
+          service: "cindex",
+          level,
+          message,
+          extra,
+        },
+      })
+      return
+    } catch {
+      // Fall back to console logging if structured logging is unavailable.
+    }
+
+    const line = `[cindex] ${message}`
+    if (level === "error") console.error(line, extra)
+    else if (level === "warn") console.warn(line, extra)
+    else console.log(line, extra)
+  }
+
+  return {
+    info: (message, extra) => log("info", message, extra),
+    warn: (message, extra) => log("warn", message, extra),
+    error: (message, extra) => log("error", message, extra),
   }
 }
 
@@ -689,14 +805,15 @@ function formatReference(ref: { file: string; line: number; text: string }): str
 
 // ── Plugin ─────────────────────────────────────────────────────────────────
 
-export const CIndexPlugin: Plugin = async ({ directory, worktree }) => {
+export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
   const root = worktree || directory
   let indexer: CIndexer | null = null
+  const log = createLogger(client)
 
   try {
-    indexer = await createIndexer(root)
+    indexer = await createIndexer(root, log)
   } catch (e) {
-    console.error(`[cindex] init failed: ${e}`)
+    await log.error("init failed", { error: String(e), root })
     return {}
   }
 
@@ -711,7 +828,7 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree }) => {
           file: tool.schema.string().optional().describe("Relative file path to filter"),
         },
         execute: async (args) => {
-          const syms = listSymbols(idx, args.kind, args.file)
+          const syms = listSymbols(idx, args.kind, normalizeIndexedFile(root, args.file))
           return formatSymbols(syms)
         },
       }),
@@ -747,7 +864,7 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree }) => {
           file: tool.schema.string().optional().describe("Disambiguate if symbol exists in multiple files"),
         },
         execute: async (args) => {
-          const result = implementation(idx, args.name, root, args.file)
+          const result = implementation(idx, args.name, root, normalizeIndexedFile(root, args.file))
           if (!result) return `Symbol '${args.name}' not found.`
           return `${result.symbol.kind} '${result.symbol.name}' at ${result.symbol.file}:${result.symbol.startLine}\n\n${result.source}`
         },
@@ -774,7 +891,7 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree }) => {
           file: tool.schema.string().optional().describe("Restrict search to a file"),
         },
         execute: async (args) => {
-          const edges = callers(idx, args.name, args.file)
+          const edges = callers(idx, args.name, normalizeIndexedFile(root, args.file))
           if (edges.length === 0) return `No callers found for '${args.name}'.`
           return `Callers of '${args.name}' (${edges.length}):\n${edges.map(formatCallEdge).join("\n")}`
         },
@@ -800,16 +917,26 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree }) => {
         },
         execute: async (args) => {
           const chain = callchain(idx, args.name, args.max_depth ?? 5)
-          if (chain.chain.length === 0) return `Function '${args.name}' not found in index.`
+          if (chain.transitiveCallees.length === 0 && chain.transitiveCallers.length === 0) {
+            return `Function '${args.name}' not found in index.`
+          }
           const lines: string[] = []
           lines.push(`Call chain for '${args.name}':`)
           lines.push("")
-          lines.push(`Transitive callees (${chain.chain.length}):`)
-          lines.push(...chain.chain.map((fn, i) => `  ${i + 1}. ${fn}`))
-          if (chain.callers.length > 0) {
+          lines.push(`Transitive callers (${chain.transitiveCallers.length}):`)
+          lines.push(...chain.transitiveCallers.map((fn, i) => `  ${i + 1}. ${fn}`))
+          lines.push("")
+          lines.push(`Transitive callees (${chain.transitiveCallees.length}):`)
+          lines.push(...chain.transitiveCallees.map((fn, i) => `  ${i + 1}. ${fn}`))
+          if (chain.directCallers.length > 0) {
             lines.push("")
-            lines.push(`Direct callers (${chain.callers.length}):`)
-            lines.push(...chain.callers.map(formatCallEdge))
+            lines.push(`Direct callers (${chain.directCallers.length}):`)
+            lines.push(...chain.directCallers.map(formatCallEdge))
+          }
+          if (chain.directCallees.length > 0) {
+            lines.push("")
+            lines.push(`Direct callees (${chain.directCallees.length}):`)
+            lines.push(...chain.directCallees.map(formatCallEdge))
           }
           return lines.join("\n")
         },
@@ -821,14 +948,15 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree }) => {
           file: tool.schema.string().describe("Relative file path"),
         },
         execute: async (args) => {
-          const incs = includes(idx, args.file)
+          const file = normalizeIndexedFile(root, args.file)
+          const incs = file ? includes(idx, file) : []
           if (incs.length === 0) {
-            return args.file in idx.files
-              ? `No includes found in ${args.file}.`
+            return file && file in idx.files
+              ? `No includes found in ${file}.`
               : `File '${args.file}' not in index.`
           }
           const lines = incs.map(i => `  ${i.isSystem ? "<system>" : "\"local\""}  ${i.path}`)
-          return `Includes in ${args.file}:\n${lines.join("\n")}`
+          return `Includes in ${file}:\n${lines.join("\n")}`
         },
       }),
 
@@ -848,12 +976,7 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree }) => {
         execute: async (args) => {
           let content = readFileContent(idx, root, args.file)
           if (!content) {
-            const fullPath = path.join(root, args.file)
-            try {
-              content = fs.readFileSync(fullPath, "utf-8")
-            } catch {
-              return `File '${args.file}' not found.`
-            }
+            return `File '${args.file}' not found in project.`
           }
           return content
         },
@@ -868,7 +991,11 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree }) => {
         },
         execute: async (args) => {
           const maxResults = args.max_results ?? 100
-          const refs = findReferences(root, idx, args.name, args.file)
+          const file = normalizeIndexedFile(root, args.file)
+          if (args.file && !file) {
+            return `File '${args.file}' is outside the project root.`
+          }
+          const refs = findReferences(root, idx, args.name, file)
           if (refs.length === 0) return `No references found for '${args.name}'.`
           const truncated = refs.length > maxResults
           const shown = refs.slice(0, maxResults)
@@ -880,12 +1007,12 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree }) => {
 
     event: async ({ event }) => {
       if (!indexer) return
-      if (event.type === "file.watcher.updated") {
+      if (event.type === "file.watcher.updated" || event.type === "file.edited") {
         const props = (event as any).properties
         if (!props?.file) return
-        const rel = path.relative(root, props.file)
-        if (!rel.startsWith("..") && (rel.endsWith(".c") || rel.endsWith(".h"))) {
-          indexer.updateFile(rel)
+        const resolved = normalizeIndexedFile(root, props.file)
+        if (resolved && (resolved.endsWith(".c") || resolved.endsWith(".h"))) {
+          indexer.updateFile(resolved, props.event)
         }
       }
     },
