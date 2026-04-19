@@ -1,0 +1,10 @@
+{
+  "dependencies": {
+    "@opencode-ai/plugin": "1.4.7",
+    "tree-sitter-c": "^0.24.1",
+    "web-tree-sitter": "^0.25.6"
+  },
+  "devDependencies": {
+    "tsx": "^4.21.0"
+  }
+}
