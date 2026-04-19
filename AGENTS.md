@@ -46,48 +46,72 @@ Treat `src/` as primary and `vendor/` as secondary:
 - Keep `vendor/` indexed and available because it often contains useful implementation context.
 - Avoid drifting into `vendor/` unless the task actually requires dependency internals.
 
-The default navigation workflow is:
+### Default Navigation Workflow
+
 1. `c_overview` for project shape and entry points.
 2. `c_lookup` for exact symbols when a likely name is known.
 3. `c_search` for fuzzy symbol discovery when the exact name is unknown.
-4. `c_symbols` for per-file inventory after the target file is known.
-5. `c_impl`, `c_struct`, `c_callers`, `c_callees`, `c_callchain`, `c_includes` to answer the specific question.
+4. `c_symbols` for per-file or per-directory inventory after the target file is known.
+5. `c_impl`, `c_struct`, `c_callers`, `c_callees`, `c_callchain`, `c_call_tree`, `c_includes` to answer the specific question.
 6. `c_file` only after the structural tools have narrowed the read target.
 7. `grep` only for strings, comments, or non-symbol patterns.
 
-### Tool Priority Order
+### Tool Reference (14 tools)
 
-1. **`c_overview`**: Start here for project big picture, file counts, symbol stats, and entry points.
-2. **`c_lookup`**: Find a symbol by exact name.
-3. **`c_search`**: Search symbols by substring when the exact name is unknown.
-4. **`c_symbols`**: List symbols by kind and optionally by file.
-5. **`c_impl`**: Read the full implementation of a narrowed symbol.
-6. **`c_struct`**: Get authoritative struct fields and types.
-7. **`c_callers`**: Find who calls a function.
-8. **`c_callees`**: Find what a function calls.
-9. **`c_callchain`**: Get transitive caller and callee relationships.
-10. **`c_includes`**: Inspect includes for a specific file.
-11. **`c_file`**: Read a full C file only when the structural tools are not enough.
-12. **`c_references`**: Find symbol references after the target symbol is known.
+| # | Tool | Purpose | Key Params |
+|---|------|---------|------------|
+| 1 | `c_overview` | File counts, symbol stats, entry points. Zero-waste first-contact tool. | _none_ |
+| 2 | `c_lookup` | Exact name lookup. Returns signature, file, line, visibility. | `name`, `file?` |
+| 3 | `c_search` | Substring search. Prefix matches ranked first. Has `max_results` (default 100) to prevent vendor explosion. | `query`, `scope?`, `kind?`, `max_results?` |
+| 4 | `c_symbols` | Per-file symbol inventory. Composable filters for kind, scope, dir, visibility. `declarations_in` shows API surface (symbols referenced in a header but defined elsewhere). | `kind?`, `file?`, `scope?`, `dir?`, `visibility?`, `declarations_in?` |
+| 5 | `c_impl` | Full source code of a symbol definition (function body, struct/enum def). | `name`, `file?` |
+| 6 | `c_struct` | Struct fields and types. Resolves typedef chains — opaque types show the typedef declaration, underlying types show fields via typedef. | `name` |
+| 7 | `c_callers` | All direct call sites of a function across the project. | `name`, `file?` |
+| 8 | `c_callees` | All direct-identifier callees of a function. | `name`, `file?` |
+| 9 | `c_callchain` | Transitive caller + callee lists. Default max_depth=5. | `name`, `file?`, `max_depth?` |
+| 10 | `c_call_tree` | Indented BFS call tree from a function. Deduplicates with "see above". Default max_depth=4. Most valuable tool for understanding control flow. | `name`, `file?`, `max_depth?` |
+| 11 | `c_includes` | `#include` directives. Single file or all files in a directory. Distinguishes system vs local. | `file?`, `dir?` |
+| 12 | `c_file` | Raw file read with offset/limit. Files >500 lines are capped unless limit is explicit. | `file`, `offset?`, `limit?` |
+| 13 | `c_references` | All references to a symbol across the project. Tracks identifiers, type identifiers, and **struct field accesses** (e.g. `state->field`). Has scope filter and max_results (default 100). | `name`, `file?`, `max_results?`, `scope?` |
 
-### Use These Mappings
+### Scope Filtering
+
+Several tools accept a `scope` param:
+- **`src`** — only files in `src/`
+- **`local`** — all non-vendor files (default when vendor files exist)
+- **`vendor`** — only vendor files
+- **`all`** — everything
+
+Use `scope: "vendor"` or `scope: "all"` when the task requires dependency internals.
+
+### Key Filters on `c_symbols`
+
+- **`kind`**: `function`, `struct`, `enum`, `typedef`, `macro`, `global`
+- **`visibility`**: `static` (file-local), `exported` (non-static)
+- **`dir`**: directory prefix (e.g. `src/core` matches `src/core/main.c`)
+- **`declarations_in`**: show API surface — symbols referenced in a header but defined elsewhere
+
+### Query Mappings
 
 - **"What does this project do?"** -> `c_overview`
 - **"Where is function X defined?"** -> `c_lookup` then `c_impl`
 - **"What calls this function?"** -> `c_callers`
 - **"What does this function call?"** -> `c_callees` or `c_callchain`
-- **"What are the fields of this struct?"** -> `c_struct`
-- **"Show me all functions in this file"** -> `c_symbols` with a file filter
-- **"Find symbols matching a pattern"** -> `c_search`
-- **"I need to see the whole file"** -> `c_file`
+- **"Show me the call flow from main"** -> `c_call_tree`
+- **"What are the fields of this struct?"** -> `c_struct` (resolves typedefs for opaque types)
+- **"Show me all functions in this file"** -> `c_symbols` with `file` filter
+- **"Show me the API surface of this header"** -> `c_symbols` with `declarations_in`
+- **"Find symbols matching a pattern"** -> `c_search` (use `max_results` for broad queries)
+- **"I need to see the whole file"** -> `c_file` (respects offset/limit, caps at 500 lines)
 - **"What headers does this file include?"** -> `c_includes`
-- **"Where is this variable, type, or macro used?"** -> `c_references`
+- **"Where is this variable, type, macro, or struct field used?"** -> `c_references`
+- **"What headers are included across src/?"** -> `c_includes` with `dir: "src"`
 
 ### Do Not
 
 - Do NOT use `grep` or `rg` to find symbols. Use `c_lookup`, `c_search`, or `c_symbols`.
 - Do NOT `read` entire files just to find a signature. Use `c_lookup` first.
-- Do NOT manually trace call chains. Use `c_callers`, `c_callees`, or `c_callchain`.
+- Do NOT manually trace call chains. Use `c_callers`, `c_callees`, `c_callchain`, or `c_call_tree`.
 - Do NOT guess struct fields. Use `c_struct` for ground truth.
 - Do NOT grep for symbol usage. Use `c_references`.
 - Do NOT open large files until a cindex tool has narrowed the target file and symbol.
@@ -104,6 +128,7 @@ The default navigation workflow is:
 - If a symbol appears in both `src/` and `vendor/`, start with the `src/` version unless the task explicitly points into `vendor/`.
 - Avoid repeating searches that already answered the question.
 - Prefer short summaries of findings over pasting large code blocks when a summary is sufficient.
+- Use `max_results` on `c_search` and `c_references` when querying broad terms to prevent context waste.
 
 Use `grep` only for:
 - string literals

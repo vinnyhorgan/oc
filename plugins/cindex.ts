@@ -227,7 +227,7 @@ function loadCache(root: string): ProjectIndex | null {
   try {
     const data = fs.readFileSync(cp, "utf-8")
     const idx: ProjectIndex = JSON.parse(data)
-    if (idx.version !== 2 && idx.version !== 3) return null
+    if (idx.version !== 4) return null
     if (idx.projectRoot !== root) return null
     idx.scan ??= { hitMaxDepth: false, hitMaxFiles: false }
     idx.nameIndex = buildNameIndex(idx)
@@ -320,7 +320,7 @@ async function ensureInit(): Promise<void> {
   Q_INCLUDE = new Query(C, "(preproc_include path: (_) @path) @inc")
   Q_STRUCT_NAMED = new Query(C, "(struct_specifier name: (type_identifier) @name body: (field_declaration_list) @body) @s")
   Q_STRUCT_ANON = new Query(C, "(type_definition type: (struct_specifier body: (field_declaration_list) @body) declarator: (type_identifier) @name) @td")
-  Q_REFERENCE = new Query(C, "[(identifier) (type_identifier)] @ref")
+  Q_REFERENCE = new Query(C, "[(identifier) (type_identifier) (field_identifier)] @ref")
 }
 
 function findIdentifier(node: any): string | null {
@@ -719,7 +719,7 @@ interface CIndexer {
 
 async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
   const emptyIndex: ProjectIndex = {
-    version: 3,
+    version: 4,
     projectRoot: root,
     files: {},
     nameIndex: {},
@@ -742,7 +742,7 @@ async function createIndexer(root: string, log: Logger): Promise<CIndexer> {
 
   const cached = loadCache(root)
   const index: ProjectIndex = cached ?? {
-    version: 3,
+    version: 4,
     projectRoot: root,
     files: {},
     nameIndex: {},
@@ -867,8 +867,8 @@ function lookup(index: ProjectIndex, name: string, file?: string): Symbol[] {
   return syms.sort(compareSymbols)
 }
 
-function search(index: ProjectIndex, query: string, scope?: ScopeFilter, kind?: string): Symbol[] {
-  if (!query) return []
+function search(index: ProjectIndex, query: string, scope?: ScopeFilter, kind?: string, maxResults?: number): { results: Symbol[]; truncated: boolean } {
+  if (!query) return { results: [], truncated: false }
   const effectiveScope = scope ?? defaultScope(index)
   const q = query.toLowerCase()
   const results: Symbol[] = []
@@ -879,11 +879,16 @@ function search(index: ProjectIndex, query: string, scope?: ScopeFilter, kind?: 
       if (s.name.toLowerCase().includes(q)) results.push(s)
     }
   }
-  return results.sort((a, b) => {
+  results.sort((a, b) => {
     const aStarts = a.name.toLowerCase().startsWith(q) ? 0 : 1
     const bStarts = b.name.toLowerCase().startsWith(q) ? 0 : 1
     return aStarts - bStarts || compareSymbols(a, b) || a.name.localeCompare(b.name)
   })
+  const limit = maxResults ?? 0
+  if (limit > 0 && results.length > limit) {
+    return { results: results.slice(0, limit), truncated: true }
+  }
+  return { results, truncated: false }
 }
 
 function implementation(index: ProjectIndex, name: string, root: string, file?: string): { source: string; symbol: Symbol } | null {
@@ -917,6 +922,21 @@ function getStructFields(index: ProjectIndex, name: string): StructField[] | nul
     }
   }
   return null
+}
+
+function findTypedefChain(index: ProjectIndex, name: string): { typedefSym: Symbol; underlyingTag: string; fields: StructField[] | null } | null {
+  const cleanName = name.startsWith("struct ") ? name.substring(7).trim() : name
+  const typedefs = (index.nameIndex[cleanName] ?? []).filter(s => s.kind === "typedef")
+  if (typedefs.length === 0) return null
+  const td = typedefs[0]!
+  const m = td.signature.match(/typedef\s+struct\s+(\w+)/)
+  const underlyingTag = m ? m[1]! : ""
+  let fields: StructField[] | null = null
+  if (underlyingTag) {
+    fields = getStructFields(index, underlyingTag)
+    if (!fields) fields = getStructFields(index, `struct ${underlyingTag}`)
+  }
+  return { typedefSym: td, underlyingTag, fields }
 }
 
 function callers(index: ProjectIndex, name: string, file?: string, targetFile?: string): CallEdge[] {
@@ -1263,13 +1283,15 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
           query: tool.schema.string().describe("Search query (case-insensitive substring)"),
           scope: tool.schema.enum(["src", "local", "vendor", "all"]).optional().describe("Filter by file scope: src, local (default), vendor, all"),
           kind: tool.schema.enum(["function", "struct", "enum", "typedef", "macro", "global"]).optional().describe("Filter by symbol kind"),
+          max_results: tool.schema.number().optional().describe("Max results to return (default: 100)"),
         },
         execute: async (args) => {
-          const syms = search(idx, args.query, args.scope, args.kind)
+          const { results: syms, truncated } = search(idx, args.query, args.scope, args.kind, args.max_results ?? 100)
           if (syms.length === 0) return `No symbols matching '${args.query}'.`
           const scopeSummary = summarizeScopes(syms)
           const details = formatSymbols(syms)
-          return scopeSummary ? `${scopeSummary}\n\n${details}` : details
+          const note = truncated ? `\n... and more (use max_results to see all)` : ""
+          return (scopeSummary ? `${scopeSummary}\n\n${details}` : details) + note
         },
       }),
 
@@ -1289,16 +1311,29 @@ export const CIndexPlugin: Plugin = async ({ directory, worktree, client }) => {
       }),
 
       c_struct: tool({
-        description: "Get the fields of a C struct with their types. Works for named structs and typedef'd structs.",
+        description: "Get the fields of a C struct with their types. Works for named structs and typedef'd structs. Resolves typedef chains for opaque types.",
         args: {
           name: tool.schema.string().describe("Struct name (with or without 'struct ' prefix)"),
         },
         execute: async (args) => {
           const fields = getStructFields(idx, args.name)
-          if (!fields) return `Struct '${args.name}' not found in index.`
-          if (fields.length === 0) return `Struct '${args.name}' has no indexed fields.`
-          const lines = fields.map(f => `  ${f.type.padEnd(30)} ${f.name}`)
-          return `${args.name} (${fields.length} fields):\n${lines.join("\n")}`
+          if (fields && fields.length > 0) {
+            const lines = fields.map(f => `  ${f.type.padEnd(30)} ${f.name}`)
+            return `${args.name} (${fields.length} fields):\n${lines.join("\n")}`
+          }
+          if (fields && fields.length === 0) return `Struct '${args.name}' has no indexed fields.`
+          const chain = findTypedefChain(idx, args.name)
+          if (chain) {
+            if (chain.fields && chain.fields.length > 0) {
+              const lines = chain.fields.map(f => `  ${f.type.padEnd(30)} ${f.name}`)
+              const header = chain.underlyingTag !== args.name
+                ? `${args.name} -> struct ${chain.underlyingTag} (via typedef)\n`
+                : `${args.name}\n`
+              return `${header}(${chain.fields.length} fields):\n${lines.join("\n")}`
+            }
+            return `opaque type: ${chain.typedefSym.signature}\n  No visible struct fields (forward-declared or defined in a .c file).\n  Typedef at ${chain.typedefSym.file}:${chain.typedefSym.startLine}`
+          }
+          return `Struct '${args.name}' not found in index.`
         },
       }),
 

@@ -918,4 +918,62 @@ describe("cindex plugin", () => {
     expect(result).toContain("  bar")
     expect(result).toContain("  baz")
   })
+
+  test("c_search max_results truncates output", async () => {
+    const root = createRoot("cindex-search-max")
+    const files: Record<string, string> = {}
+    for (let i = 0; i < 20; i++) {
+      files[`src/mod${i}.c`] = `int myfunc_mod${i}(void) { return ${i}; }\n`
+    }
+    writeProject(root, files)
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_search", { query: "myfunc", max_results: 5 })
+    expect(result).toContain("more (use max_results to see all)")
+    const lines = result.split("\n").filter((l: string) => l.includes("myfunc"))
+    expect(lines.length).toBe(5)
+  })
+
+  test("c_struct resolves typedef chain for opaque types", async () => {
+    const root = createRoot("cindex-typedef-chain")
+    writeProject(root, {
+      "src/types.h": "typedef struct _OpaqueHandle OpaqueHandle;\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_struct", { name: "OpaqueHandle" })
+    expect(result).toContain("opaque type")
+    expect(result).toContain("typedef struct _OpaqueHandle OpaqueHandle")
+    expect(result).toContain("No visible struct fields")
+  })
+
+  test("c_struct resolves typedef chain with underlying fields", async () => {
+    const root = createRoot("cindex-typedef-fields")
+    writeProject(root, {
+      "src/types.h": "typedef struct _Point Point;\nstruct _Point { int x; int y; };\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_struct", { name: "Point" })
+    expect(result).toContain("via typedef")
+    expect(result).toContain("_Point")
+    expect(result).toContain("int")
+    expect(result).toContain("x")
+  })
+
+  test("c_references tracks struct field access", async () => {
+    const root = createRoot("cindex-field-refs")
+    writeProject(root, {
+      "src/main.c": "typedef struct { int count; } Counter;\nvoid inc(Counter *c) { c->count++; }\nint get(Counter *c) { return c->count; }\n",
+    })
+
+    const hooks = await createPlugin(root)
+
+    const result = await runTool(hooks, root, "c_references", { name: "count" })
+    expect(result).toContain("count")
+    expect(result).toContain("src/main.c")
+  })
 })
