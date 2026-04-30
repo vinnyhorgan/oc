@@ -27,16 +27,7 @@
       "oauth": {}
     }
   },
-  "agent": {
-    "general": {
-      "model": "google/gemini-3-flash-preview"
-    },
-    "explore": {
-      "model": "google/gemini-3-flash-preview"
-    }
-  },
   "plugin": [
-    "@tarquinen/opencode-dcp@latest",
     "opencode-handoff"
   ]
 }
